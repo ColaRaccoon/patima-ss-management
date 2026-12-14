@@ -261,7 +261,9 @@ export class OperationService {
     }
 
     try {
-      await this.runOperation(operation);
+      if (this.databaseService.usesScopedPostgres?.()) {
+        await this.databaseService.withSnapshot({ storeId: operation.storeId }, () => this.runOperation(operation));
+      } else await this.runOperation(operation);
     } finally {
       await lock.release();
     }

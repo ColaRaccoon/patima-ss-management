@@ -15,6 +15,13 @@ export class EnvironmentBootstrapService implements OnApplicationBootstrap {
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
+    if (this.databaseService.usesScopedPostgres?.()) {
+      return this.databaseService.withSnapshot({ tables: ["stores", "commerceCredentials"] }, () => this.bootstrapCredentials());
+    }
+    return this.bootstrapCredentials();
+  }
+
+  private async bootstrapCredentials(): Promise<void> {
     const bootstrapStore = this.naverCommerceConfigService.getBootstrapStorePayload();
     if (!bootstrapStore) {
       return;

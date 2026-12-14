@@ -12,11 +12,20 @@ Smart Store profit management MVP for order, mapping, ad cost, and profit tracki
 
 ```bash
 npm install
-npm run dev:backend
-npm run dev:frontend
+npm start
 ```
 
-`npm run dev` starts both servers together. Wait for the backend's `[Startup] Ready` message before using the app; loading a large PostgreSQL dataset can take time. The page shows a loading indicator and a retry button if the backend is not ready yet. Unchanged environment credentials are not saved again during startup.
+`npm start` and `npm run dev` use the same supervised local launcher. It builds the backend, waits for `/api/v1/health` to confirm database readiness (up to 180 seconds during a connection outage), and only then starts the screen at http://localhost:3000. PostgreSQL startup no longer loads historical records. The launcher refuses occupied ports instead of silently changing the URL, and restarts an exited backend up to five times with backoff. A readiness timeout or build/frontend failure terminates the launch with an explicit error. `FRONTEND_PORT` and backend `PORT` can override the defaults; the launcher passes the matching API URL to the frontend. Keep the launcher running while using the app.
+
+The separate `dev:frontend`, `dev:backend`, and watch commands are for development diagnostics; a frontend alone cannot serve live data. During a backend outage the error screen probes a lightweight health route and reloads after recovery; unrelated page errors do not trigger reload loops. Unchanged environment credentials are not saved again during startup. Run `npm run test:startup` to verify readiness gating, cancellation, timeout, and duplicate-port protection.
+
+PostgreSQL startup performs a connection probe and an indexed schema-version lookup; it does not read order/ad/audit history or run historical mapping repair. Environment credential bootstrap reads only store/credential configuration. Prepare a new or upgraded database explicitly with `npm run db:prepare`; schema scans, hash backfills, index creation, and legacy file imports are not startup work. Use the existing DB import tools for an intentional file-to-PostgreSQL migration.
+
+PostgreSQL snapshots are request/job scoped, using repeatable-read transactions and AsyncLocalStorage isolation, and are discarded afterward. Dashboard and profit calculations query the selected store/date range; order lists fetch a page plus its related orders; sync-status polling fetches only the selected batches and their operations. Latest-date queries run in SQL. Signature counters use the values maintained by order sync, with a bounded-to-selected-signatures compatibility lookup for legacy records. Global caches of historical rows and startup mapping repair are gone; explicit historical recalculation remains available through the existing jobs.
+
+General writes compare the scoped before/after rows, lock affected IDs, reject stale writes with HTTP 409, and delete only rows explicitly removed from that loaded scope. Unloaded dates/stores are never interpreted as missing records. Profit recalculation loads its committed date inputs independently, including after a small ad-upload admission scope. Broad legacy editing/recalculation jobs still read the relevant store history on demand; this cost is not part of application startup. File storage retains its full JSON snapshot behavior.
+
+`npm test` includes regressions that forbid historical reads during PostgreSQL startup and verify scope isolation, date predicates, delta deletion, and stale-write protection. `node scripts/verify-scoped-commits.cjs` additionally tests commit/rollback against connection-local PostgreSQL TEMP tables without changing application data. `node scripts/verify-scoped-startup.cjs` compares an explicitly captured `backups/scoped-storage-baseline.json` with a worker-disabled shadow server on port 4100 and reports startup/read timings.
 
 Development output is stored in `apps/frontend/.next-dev`, separately from the production build in `.next`, so running `npm run build` does not overwrite the running development server. `NEXT_DIST_DIR` overrides this default when needed.
 
@@ -82,10 +91,10 @@ Add `--yes` only after creating a fresh snapshot and stopping the backend.
 
 - If `DATABASE_URL` exists, PostgreSQL is the primary storage provider.
 - If `DATABASE_URL` is missing, the backend falls back to `apps/backend/data/database.json`.
-- Runtime PostgreSQL storage is one row per record in `id + payload JSONB + payload_hash + updated_at` tables. The backend still loads a `DatabaseShape` memory snapshot on startup for shared business logic and file-mode parity.
+- Runtime PostgreSQL storage is one row per record in `id + payload JSONB + payload_hash + updated_at` tables. Shared business logic receives a request/job-scoped `DatabaseShape`; PostgreSQL startup does not load a memory snapshot.
 - General write APIs use committed persistence: a successful PostgreSQL write response means the snapshot transaction committed, and file fallback writes through a temporary file before rename.
 - Manual order/ad mapping hot paths now bypass full `DatabaseShape` snapshot persistence in PostgreSQL mode. They lock and update only selected signature/row payloads, update `payload_hash`, refresh the same rows in memory, and replace only affected daily profit summary dates.
-- PostgreSQL runtime snapshot persistence keeps the JSONB payload tables but writes changed snapshots with row-level upsert/delete and `payload_hash`; full PC sync remains `scripts/db-export.mjs` / `scripts/db-import.mjs`.
+- PostgreSQL runtime persistence keeps the JSONB payload tables and writes only changed rows from the loaded scope, with explicit-ID deletes and stale-write checks; full PC sync remains `scripts/db-export.mjs` / `scripts/db-import.mjs`.
 - DB maintenance scripts cover size reporting, manual order raw payload pruning, audit log archiving, operation archiving, and restore rehearsal. See `scripts/README.md` and `DB_RESTORE_RUNBOOK.md`.
 - If matching `NAVER_*` values exist, the backend bootstraps a Smart Store record and seller credential automatically.
 - Credential test now issues a real SELLER token and checks seller account/channel endpoints.

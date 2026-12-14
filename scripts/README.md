@@ -4,9 +4,9 @@
 
 ## 현재 PostgreSQL 저장 구조
 
-현재 runtime PostgreSQL 저장소는 정규화된 컬럼 모델이 아니라 `DatabaseShape`의 각 컬렉션을 payload table로 나눈 구조입니다. 각 table은 기본적으로 `id`, `payload JSONB`, `payload_hash`, `updated_at`을 가지며, backend 시작 시 payload table을 읽어 메모리 snapshot을 구성합니다.
+현재 runtime PostgreSQL 저장소는 `DatabaseShape`의 각 컬렉션을 payload table로 나눈 구조입니다. 각 table은 `id`, `payload JSONB`, `payload_hash`, `updated_at`을 가집니다. 백엔드 시작 시 전체 payload를 읽지 않으며 연결·스키마 버전만 확인합니다. 스키마 준비는 `npm run db:prepare`로 별도 실행합니다.
 
-일반 `writeCommitted()` 경로는 메모리 `DatabaseShape`를 deep clone하고 변경된 snapshot을 PostgreSQL에 committed persistence로 저장합니다. `persistSnapshotToPostgres()`는 payload table을 순회하면서 `payload_hash` 기반 upsert/delete를 수행하므로, 변경되지 않은 row의 최종 UPDATE는 피하지만 전체 컬렉션 순회/직렬화/hash 비용은 남아 있습니다.
+일반 `writeCommitted()` 경로는 요청별 조회 범위의 변경 행만 저장합니다. 조회하지 않은 행은 삭제 대상으로 간주하지 않으며, 같은 행이 조회 이후 변경됐다면 409 충돌로 거부합니다. 대시보드·손익은 스토어/날짜 범위, 주문은 페이지 범위로 조회합니다. 과거 전체 재계산 등 넓은 범위의 작업은 요청 시 해당 스토어 이력을 조회하며, 시작 과정에서는 수행하지 않습니다.
 
 수동 매핑처럼 자주 누르는 hot path는 PostgreSQL mode에서 이 전체 snapshot persistence를 타지 않도록 분리했습니다.
 

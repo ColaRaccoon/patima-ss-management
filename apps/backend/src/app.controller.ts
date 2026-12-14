@@ -111,7 +111,8 @@ export class AppController {
   ) {}
 
   @Get("health")
-  health() {
+  async health() {
+    await this.databaseService.assertStatusReadable();
     return formatApiSuccess({
       ok: true,
       persistence: this.databaseService.getPersistenceStatus(),
@@ -213,6 +214,12 @@ export class AppController {
     @Query("pageSize") pageSize?: string,
   ) {
     await this.databaseService.assertStatusReadable();
+    if (this.databaseService.usesScopedPostgres()) {
+      const selectedPage = Number.isFinite(Number(page)) ? Math.max(1, Math.floor(Number(page))) : 1;
+      const selectedSize = Number.isFinite(Number(pageSize)) ? Math.min(50, Math.max(1, Math.floor(Number(pageSize)))) : 20;
+      return this.databaseService.withOrderSyncBatchPage({ active: active === "true", page: selectedPage, pageSize: selectedSize }, (ids, total) =>
+        formatApiSuccess({ items: ids.map((id) => this.orderSyncBatchService.get(id)), total, page: selectedPage, pageSize: selectedSize }));
+    }
     return formatApiSuccess(
       this.orderSyncBatchService.list(
         active === "true",
@@ -225,6 +232,9 @@ export class AppController {
   @Get("order-sync-batches/:id")
   async getOrderSyncBatch(@Param("id") id: string) {
     await this.databaseService.assertStatusReadable();
+    if (this.databaseService.usesScopedPostgres()) {
+      return this.databaseService.withOrderSyncBatchPage({ id, page: 1, pageSize: 1 }, () => formatApiSuccess(this.orderSyncBatchService.get(id)));
+    }
     return formatApiSuccess(this.orderSyncBatchService.get(id));
   }
 
@@ -863,6 +873,9 @@ export class AppController {
 
   @Get("profits/latest-date")
   getLatestProfitDate(@Query("storeId") storeId: string) {
+    if (this.databaseService.usesScopedPostgres()) {
+      return this.databaseService.queryLatestActivityDate(storeId).then(formatApiSuccess);
+    }
     return this.profitService.getLatestActivityDate(storeId);
   }
 

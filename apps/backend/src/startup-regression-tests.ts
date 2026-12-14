@@ -16,7 +16,6 @@ import { mock } from "node:test";
 import { OrderMappingService } from "./order-mapping.service";
 import { CampaignMappingService } from "./campaign-mapping.service";
 import { recalculateAdCampaignSignaturesForStore } from "./ad-mapping-engine";
-import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 
 async function runPostgresStartupTests() {
   const schemaFixture = (version?: number, indexesReady = true) => {
@@ -56,47 +55,6 @@ async function runPostgresStartupTests() {
     "unique-index fallback must be retried after duplicate repair");
   console.log("PASS startup schema migrations run once per version and retry failures or duplicate fallbacks");
 
-  for (const fail of [false, true]) {
-    const service = Object.create(DatabaseService.prototype) as any;
-    let active = 0;
-    let peak = 0;
-    let normalized = false;
-    const tables: string[] = [];
-    const published = createEmptyDatabase();
-    service.database = published;
-    service.pool = { query: async (sql: string) => {
-      const table = /FROM (\w+)/.exec(sql)![1];
-      tables.push(table);
-      active++;
-      peak = Math.max(peak, active);
-      try {
-        await yieldToEventLoop();
-        if (fail && table === "order_items") throw new Error("table read failed");
-        return { rows: [{ payload: { id: table } }] };
-      } finally { active--; }
-    } };
-    service.normalizeSnapshot = (snapshot: ReturnType<typeof createEmptyDatabase>) => {
-      assert.equal(active, 0, "normalization must wait for every table");
-      normalized = true;
-      return snapshot;
-    };
-    if (fail) {
-      await assert.rejects(() => service.loadSnapshotFromPostgres(), /table read failed/);
-      assert.equal(normalized, false, "failed loading must not normalize a partial snapshot");
-    } else {
-      const snapshot = await service.loadSnapshotFromPostgres();
-      assert.equal(normalized, true);
-      assert.equal(snapshot.stores[0].id, "stores");
-      assert.equal(snapshot.orderItems[0].id, "order_items");
-      assert.equal(snapshot.adCampaignDailyCosts[0].id, "ad_campaign_daily_costs");
-      assert.equal(Object.values(snapshot).every((rows) => (rows as unknown[]).length === 1), true);
-    }
-    assert.equal(peak, 4, "startup must use bounded parallel reads");
-    assert.equal(active, 0, "failed loading must also drain all workers");
-    assert.equal(tables.length, new Set(tables).size, "tables must not load twice");
-    assert.equal(service.database, published, "loading alone must not publish partial state");
-  }
-  console.log("PASS startup loads all tables with four workers and drains failed reads before rejecting");
 }
 
 export async function runStartupRegressionTests() {

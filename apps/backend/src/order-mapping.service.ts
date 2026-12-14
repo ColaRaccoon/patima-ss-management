@@ -29,6 +29,9 @@ export class OrderMappingService implements OnModuleInit, OnApplicationBootstrap
   }
 
   async onApplicationBootstrap(): Promise<void> {
+    // Persisted mappings are authoritative. Historical repair is an explicit
+    // recalculation job, never a prerequisite for accepting requests.
+    if (this.databaseService.usesScopedPostgres?.()) return;
     const storeIds = Array.from(new Set(this.databaseService.getSnapshot().stores.map((store) => store.id)));
     for (const storeId of storeIds) {
       const snapshot = this.databaseService.getSnapshot();

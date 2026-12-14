@@ -38,6 +38,7 @@ export class CampaignMappingService implements OnModuleInit, OnApplicationBootst
   // Nest runs provider onModuleInit hooks concurrently. The database snapshot
   // is only guaranteed to be loaded once all module initialization has finished.
   async onApplicationBootstrap(): Promise<void> {
+    if (this.databaseService.usesScopedPostgres?.()) return;
     const startedAt = Date.now();
     const storeIds = Array.from(new Set(this.databaseService.getSnapshot().stores.map((store) => store.id)));
     if (storeIds.length === 0) return;

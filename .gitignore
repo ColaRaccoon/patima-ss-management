@@ -12,6 +12,7 @@ coverage
 /cloudflared.exe
 .DS_Store
 *.log
+.app-runtime.lock
 apps/backend/uploads
 apps/backend/data/*.json
 apps/backend/**/data/*.json

@@ -48,7 +48,7 @@ const drain = async () => {
   for (let i = 0; i < 40; i++) await Promise.resolve();
 };
 
-function harness(url = "http://localhost/orders") {
+function harness(url = "http://localhost/orders", savedRequest?: { path: string; body: Record<string, unknown> }) {
   const effects: Array<() => () => void> = [];
   const states: unknown[] = [];
   const listeners = new Map<string, Set<(event?: any) => void>>();
@@ -66,10 +66,13 @@ function harness(url = "http://localhost/orders") {
     removeEventListener: (name: string, fn: (event?: any) => void) =>
       listeners.get(name)?.delete(fn),
   };
+  const entries = new Map<string, string>();
+  const pendingKey = "order-sync-pending-request-v1";
+  if (savedRequest) entries.set(pendingKey, JSON.stringify(savedRequest));
   const storage = {
-    getItem: () => null,
-    setItem: () => {},
-    removeItem: () => {},
+    getItem: (key: string) => entries.get(key) ?? null,
+    setItem: (key: string, value: string) => entries.set(key, value),
+    removeItem: (key: string) => entries.delete(key),
   };
   const window = {
     ...events,
@@ -137,6 +140,7 @@ function harness(url = "http://localhost/orders") {
     states,
     timers,
     document,
+    pendingRequest: () => storage.getItem(pendingKey),
     setHandler: (next: typeof handler) => {
       handler = next;
     },
@@ -169,6 +173,35 @@ function harness(url = "http://localhost/orders") {
 }
 
 async function main() {
+  const saved = {
+    path: "/api/stores/store-1/order-sync",
+    body: { mode: "MANUAL", dateFrom: "2026-09-18", dateTo: "2026-09-18", idempotencyKey: "original-request-key" },
+  };
+  const restarted = harness(undefined, saved);
+  restarted.setHandler(() => { throw new Error("backend restarting"); });
+  await restarted.start();
+  assert.equal(restarted.requests.includes(saved.path), false);
+  const replayed: unknown[] = [];
+  restarted.setHandler((_path, options) => {
+    if (options?.method === "POST") {
+      replayed.push(JSON.parse(options.body));
+      return response(batch("SUCCEEDED"));
+    }
+    return response({ items: [] });
+  });
+  await restarted.advance(5000);
+  assert.deepEqual(replayed, [saved.body], "recovery reuses the original request exactly once");
+  assert.equal(restarted.pendingRequest(), null);
+  assert.equal(restarted.states[5], false, "the order buttons are unlocked");
+  assert.equal((restarted.states[0] as any[])[0].status, "SUCCEEDED");
+  restarted.stop();
+
+  const manualOnly = harness(undefined, { ...saved, path: "/api/order-sync-batches/batch-1/retry-summary" });
+  await manualOnly.start();
+  assert.equal(manualOnly.requests.length, 2, "actions without server deduplication require a manual retry");
+  assert.ok(manualOnly.pendingRequest());
+  manualOnly.stop();
+
   const idle = harness();
   await idle.start();
   assert.equal(idle.requests.length, 2);

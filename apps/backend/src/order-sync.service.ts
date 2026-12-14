@@ -787,6 +787,7 @@ export class OrderSyncService implements OnModuleInit {
       })
       .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
     const pageResult = paginate(filteredSignatures, query.page, query.pageSize);
+    await this.databaseService.loadSignaturePageContext?.(query.storeId, pageResult.items);
     const pageSignatureIds = new Set(pageResult.items.map((item) => item.id));
 
     // Precompute context to avoid N+1 queries during enrichment.

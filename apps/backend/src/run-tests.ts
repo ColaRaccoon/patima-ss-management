@@ -1,5 +1,6 @@
 import { runCampaignMappingBatchTests } from "./campaign-mapping-batch-tests";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mock } from "node:test";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,6 +28,7 @@ import {
   getRuleSnapshotHash,
 } from "./ad-mapping-engine";
 import { AD_UPLOAD_REQUIRED_HEADERS, AdsService } from "./ads.service";
+import { AuditLogService } from "./audit-log.service";
 import { DatabaseService, POSTGRES_UPSERT_BATCH_SIZE, hashPayload, stableStringify } from "./database.service";
 import { FakePurchaseService } from "./fake-purchase.service";
 import {
@@ -65,6 +67,7 @@ import { ProfitSummaryService, PROFIT_CALCULATION_VERSION } from "./profit-summa
 import { runProfitRegressionTests } from "./profit-regression-tests";
 import { runProductStatusTests } from "./product-status-tests";
 import { runStartupRegressionTests } from "./startup-regression-tests";
+import { runScopedStorageTests } from "./scoped-storage-tests";
 import { runAdUploadPersistenceTests } from "./ad-upload-persistence-tests";
 import { runAdMappingPerformanceTests } from "./ad-mapping-performance-tests";
 import { runAdUploadRegressionTests } from "./ad-upload-regression-tests";
@@ -3067,6 +3070,35 @@ runAsync("FakePurchaseService stores daily amounts by store and date with audit 
     beforeJson: 12000,
     afterJson: 0,
   });
+});
+
+runAsync("a timed-out worker read releases the connection and the queued fake purchase saves", async () => {
+  const service = new DatabaseService();
+  const releases: Array<boolean | undefined> = [];
+  const queries: string[] = [];
+  const stalled = Object.assign(new EventEmitter(), {
+    query: async (sql: string) => {
+      queries.push(sql);
+      if (sql.includes("FROM operations")) throw new Error("Query read timeout");
+      return { rows: [] };
+    },
+    release: (destroy?: boolean) => releases.push(destroy),
+  });
+  const healthy = Object.assign(new EventEmitter(), {
+    query: async (sql: string) => ({ rows: sql.includes("FROM stores") ? [{ id: "store-1" }] : [] }),
+    release: (destroy?: boolean) => releases.push(destroy),
+  });
+  const clients = [stalled, healthy];
+  Object.assign(service, { storageMode: "postgres", pool: { connect: async () => clients.shift() } });
+  const worker = service.releaseExpiredOperationLeases();
+  const purchase = new FakePurchaseService(service, { ensureWritable: () => {} } as never, new AuditLogService(service));
+  const save = purchase.upsert({ storeId: "store-1", date: "2026-11-30", amount: 12000 });
+  await assert.rejects(worker, /Query read timeout/);
+  assert.equal((await save).amount, 12000);
+  assert.equal(service.getSnapshot().dailyFakePurchases.length, 1);
+  assert.equal(service.getSnapshot().auditLogs.length, 1);
+  assert.ok(!queries.includes("ROLLBACK"));
+  assert.deepEqual(releases, [true, undefined]);
 });
 
 for (const failCommit of [false, true]) {
@@ -7420,6 +7452,7 @@ runAsync("Naver API schema, pagination, timeout and retry reliability", runNaver
 runAsync("Profit calculation regressions", runProfitRegressionTests);
 runAsync("Product status and cost coverage", runProductStatusTests);
 runAsync("Application startup regressions", runStartupRegressionTests);
+runAsync("Scoped PostgreSQL storage regressions", runScopedStorageTests);
 run("Ad mapping batch performance regressions", runAdMappingPerformanceTests);
 runAsync("Ad upload committed persistence regressions", runAdUploadPersistenceTests);
 runAsync("Ad batch upload regressions", runAdUploadRegressionTests);

@@ -8,14 +8,17 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "concurrently \"npm run dev --workspace @patima/frontend\" \"npm run dev:backend\"",
+    "dev": "node scripts/start-app.mjs",
+    "start": "node scripts/start-app.mjs",
+    "test:startup": "node --test scripts/start-app.test.mjs",
+    "db:prepare": "npm run build --workspace @patima/backend && node apps/backend/dist/apps/backend/src/prepare-database.js",
     "dev:frontend": "npm run dev --workspace @patima/frontend",
     "dev:backend": "npm run build --workspace @patima/backend && npm run start --workspace @patima/backend",
     "dev:backend:watch": "npm run start:dev --workspace @patima/backend",
     "start:backend": "npm run start --workspace @patima/backend",
     "build": "npm run build --workspace @patima/shared && npm run build --workspace @patima/backend && npm run build --workspace @patima/frontend",
     "lint": "npm run typecheck --workspace @patima/shared && npm run typecheck --workspace @patima/backend && npm run typecheck --workspace @patima/frontend",
-    "test": "npm run test --workspace @patima/backend && npm run test --workspace @patima/frontend",
+    "test": "npm run test:startup && npm run test --workspace @patima/backend && npm run test --workspace @patima/frontend",
     "format": "prettier --write ."
   },
   "devDependencies": {

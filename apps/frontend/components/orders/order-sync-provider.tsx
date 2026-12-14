@@ -34,6 +34,9 @@ type SyncContext = {
 const Context = createContext<SyncContext | null>(null);
 const pendingStorageKey = "order-sync-pending-request-v1";
 const batchWakeStorageKey = "order-sync-batch-wake-v1";
+// These endpoints deduplicate submissions using the original idempotency key.
+const canReplaySubmission = (path: string) =>
+  /^\/api\/(stores\/(?:[^/]+\/order-sync|order-sync-all)|order-sync-batches\/[^/]+\/retry-failed)$/.test(path);
 
 async function readBatchResponse(response: Response) {
   return validateOrderSyncBatch(await readOrderSyncResponse(response));
@@ -58,6 +61,7 @@ export function OrderSyncProvider({ children }: { children: ReactNode }) {
   const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const pendingRequest = useRef<PendingRequest | null>(null);
+  const recoverAfterPoll = useRef(false);
   const busy = useRef(false);
   const known = useRef(new Map<string, OrderSyncBatchView>());
   const watched = useRef(new Set<string>());
@@ -100,9 +104,10 @@ export function OrderSyncProvider({ children }: { children: ReactNode }) {
   );
 
   const send = useCallback(
-    async (request: PendingRequest) => {
+    async (request: PendingRequest, recovering = false) => {
       if (busy.current) return;
       busy.current = true;
+      recoverAfterPoll.current = false;
       setSubmitting(true);
       setSubmissionError(null);
       pendingRequest.current = request;
@@ -115,7 +120,8 @@ export function OrderSyncProvider({ children }: { children: ReactNode }) {
       try {
         // Reuse the exact key after transport loss; a second POST cannot create a second batch.
         let result: OrderSyncBatchView | undefined;
-        for (let attempt = 0; attempt < 2; attempt++) {
+        const attempts = !recovering && canReplaySubmission(request.path) ? 2 : 1;
+        for (let attempt = 0; attempt < attempts; attempt++) {
           const controller = new AbortController();
           submitController.current = controller;
           const timeout = setTimeout(() => controller.abort(), 30_000);
@@ -138,7 +144,7 @@ export function OrderSyncProvider({ children }: { children: ReactNode }) {
             result = await readBatchResponse(response);
             break;
           } catch (error) {
-            if (!mounted.current || !pendingRequest.current || attempt === 1)
+            if (!mounted.current || !pendingRequest.current || attempt + 1 === attempts)
               throw error;
           } finally {
             clearTimeout(timeout);
@@ -173,10 +179,15 @@ export function OrderSyncProvider({ children }: { children: ReactNode }) {
       } catch (error) {
         if (mounted.current) {
           // The server may have accepted a request whose POST response was lost.
-          if (pendingRequest.current) wakePoll.current?.(true);
+          if (pendingRequest.current && !recovering) {
+            recoverAfterPoll.current = canReplaySubmission(request.path);
+            wakePoll.current?.(true);
+          }
           setSubmissionError(
             pendingRequest.current
-              ? "접수 여부 확인 중입니다. 같은 요청으로 다시 확인해 주세요."
+              ? recoverAfterPoll.current
+                ? "서버 연결이 복구되면 같은 요청으로 접수 여부를 확인합니다."
+                : "접수 결과를 받지 못했습니다. 같은 요청으로 다시 확인해 주세요."
               : error instanceof Error
                 ? error.message
                 : "요청을 접수할 수 없습니다.",
@@ -229,6 +240,7 @@ export function OrderSyncProvider({ children }: { children: ReactNode }) {
         typeof saved.body?.idempotencyKey === "string"
       ) {
         pendingRequest.current = saved;
+        recoverAfterPoll.current = canReplaySubmission(saved.path);
         setPending(true);
         setSubmissionError("이전 요청의 접수 여부를 확인해 주세요.");
       }
@@ -311,6 +323,9 @@ export function OrderSyncProvider({ children }: { children: ReactNode }) {
           setLastCheckedAt(new Date().toISOString());
           failures = 0;
           initial = false;
+          if (recoverAfterPoll.current && pendingRequest.current && !busy.current) {
+            void send(pendingRequest.current, true);
+          }
         }
       } catch {
         if (!stopped) {
@@ -383,7 +398,7 @@ export function OrderSyncProvider({ children }: { children: ReactNode }) {
       window.removeEventListener("online", resume);
       window.removeEventListener("storage", onStorage);
     };
-  }, [acceptBatch]);
+  }, [acceptBatch, send]);
 
   return (
     <Context.Provider
@@ -415,7 +430,7 @@ export function useOrderSync() {
 }
 
 export function OrderSyncIndicator() {
-  const { batches, connectionError, pending } = useOrderSync();
+  const { batches, connectionError, pending, submitting } = useOrderSync();
   const active = batches.filter(isActiveBatch);
   if (!active.length && !pending && !connectionError) return null;
   return (
@@ -430,7 +445,7 @@ export function OrderSyncIndicator() {
         {connectionError
           ? "주문 동기화 상태 확인 불가"
           : pending
-            ? "주문 동기화 접수 여부 확인 중"
+            ? submitting ? "주문 동기화 접수 중" : "주문 동기화 접수 확인 필요"
             : `주문 동기화 ${active.length}건 진행 중`}{" "}
         · 상세 보기 →
       </Link>

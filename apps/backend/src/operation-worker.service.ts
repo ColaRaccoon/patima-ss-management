@@ -2,7 +2,7 @@ import { setImmediate as yieldToEventLoop } from "node:timers/promises";
 import {
   Injectable,
   OnApplicationShutdown,
-  OnModuleInit,
+  OnApplicationBootstrap,
 } from "@nestjs/common";
 import { OperationService } from "./operation.service";
 
@@ -10,7 +10,7 @@ const OPERATION_WORKER_POLL_INTERVAL_MS = 3 * 1000;
 
 @Injectable()
 export class OperationWorkerService
-  implements OnModuleInit, OnApplicationShutdown
+  implements OnApplicationBootstrap, OnApplicationShutdown
 {
   private timer: NodeJS.Timeout | null = null;
   private tickPromise: Promise<void> | null = null;
@@ -18,7 +18,7 @@ export class OperationWorkerService
 
   constructor(private readonly operationService: OperationService) {}
 
-  onModuleInit(): void {
+  onApplicationBootstrap(): void {
     const startupTimer = setTimeout(() => this.start(), 0);
     startupTimer.unref?.();
   }

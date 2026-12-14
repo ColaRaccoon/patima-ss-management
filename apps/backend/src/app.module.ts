@@ -1,4 +1,6 @@
 import { Module } from "@nestjs/common";
+import { APP_INTERCEPTOR } from "@nestjs/core";
+import { DatabaseScopeInterceptor } from "./database-scope.interceptor";
 import { AdsService } from "./ads.service";
 import { AppController } from "./app.controller";
 import { AuditLogService } from "./audit-log.service";
@@ -30,6 +32,7 @@ import { StoreService } from "./store.service";
   imports: [],
   controllers: [AppController, ProductRegistrationController, ProductStatusController],
   providers: [
+    { provide: APP_INTERCEPTOR, useClass: DatabaseScopeInterceptor },
     DatabaseService,
     AuditLogService,
     CryptoService,

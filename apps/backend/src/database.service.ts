@@ -22,6 +22,9 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { basename, dirname, isAbsolute, join, resolve } from "path";
 import { Pool, PoolClient } from "pg";
 import { isDeepStrictEqual } from "node:util";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { PROFIT_TABLES, SnapshotScope } from "./snapshot-scope";
+import { extractNameFromOptionInfo, isMeaningfulName } from "./signature-enrichment";
 import {
   applyAdCampaignSignatureToRows,
   ensureAdCampaignSignaturesForStore,
@@ -477,7 +480,17 @@ export const hashPayload = (payload: unknown): string =>
 
 @Injectable()
 export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
-  private database: DatabaseShape = createEmptyDatabase();
+  private fileDatabase: DatabaseShape = createEmptyDatabase();
+  private readonly snapshotContext = new AsyncLocalStorage<{ snapshot: DatabaseShape; raw: DatabaseShape }>();
+  private scopedPostgres = false;
+  private get database(): DatabaseShape {
+    return this.snapshotContext?.getStore()?.snapshot ?? this.fileDatabase;
+  }
+  private set database(snapshot: DatabaseShape) {
+    const context = this.snapshotContext?.getStore();
+    if (context) context.snapshot = snapshot;
+    else this.fileDatabase = snapshot;
+  }
   private readonly storageMode: StorageMode = process.env.DATABASE_URL ? "postgres" : "file";
   private pool: Pool | null = null;
   private persistenceQueue: Promise<void> = Promise.resolve();
@@ -486,6 +499,85 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
   private readonly operationExecutionLocks = new Set<string>();
 
   private readonly filePath = join(this.resolveDataDir(), "database.json");
+
+  usesScopedPostgres(): boolean { return this.scopedPostgres; }
+
+  async preparePostgresSchema(): Promise<void> {
+    if (this.storageMode !== "postgres") throw new Error("DATABASE_URL is required");
+    await this.initializePostgresStorage(true);
+  }
+
+  async withSnapshot<T>(scope: SnapshotScope, action: () => Promise<T> | T): Promise<T> {
+    if (!this.scopedPostgres) return action();
+    const raw = await this.readScopedSnapshot(scope);
+    const snapshot = this.normalizeSnapshot(raw, false);
+    return this.snapshotContext.run({ snapshot, raw }, action);
+  }
+
+  private async readScopedSnapshot(scope: SnapshotScope): Promise<DatabaseShape> {
+    const snapshot = createEmptyDatabase();
+    const tables = STORAGE_TABLES.filter((table) => !scope.tables || scope.tables.includes(table.key));
+    if (!tables.length) return snapshot;
+    const client = await this.acquirePostgresClient();
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      for (const table of tables) {
+        if (table.key === "orderItems" && scope.costUsageOnly) {
+          const evidence = await client.query<{ payload: OrderItem }>(
+            `WITH root AS (SELECT COALESCE(NULLIF(payload->>'parentSalesUnitId', ''), id) AS id
+               FROM canonical_sales_units WHERE id = $2 AND payload->>'storeId' = $1)
+             SELECT DISTINCT item.payload FROM sales_unit_cost_settings cost
+             CROSS JOIN LATERAL (SELECT payload FROM order_items item
+               WHERE item.payload->>'storeId' = cost.payload->>'storeId'
+                 AND item.payload->>'canonicalSalesUnitId' = cost.payload->>'canonicalSalesUnitId'
+                 AND item.payload->>'paymentDate' >= cost.payload->>'effectiveFrom'
+                 AND (NULLIF(cost.payload->>'effectiveTo', '') IS NULL OR item.payload->>'paymentDate' <= cost.payload->>'effectiveTo')
+               LIMIT 1) item WHERE cost.payload->>'storeId' = $1
+               AND cost.payload->>'canonicalSalesUnitId' IN (
+                 SELECT id FROM canonical_sales_units WHERE id IN (SELECT id FROM root) OR payload->>'parentSalesUnitId' IN (SELECT id FROM root)
+               )`, [scope.storeId ?? "", scope.costUsageUnitId ?? ""],
+          );
+          snapshot.orderItems = evidence.rows.map((row) => row.payload);
+          continue;
+        }
+        const values: unknown[] = [];
+        const conditions: string[] = [];
+        if (table.key === "operations" && scope.activeOperationsOnly) conditions.push("payload->>'status' IN ('QUEUED', 'RUNNING')");
+        const param = (value: unknown) => { values.push(value); return `$${values.length}`; };
+        // Store/credential reads include siblings for shared application-secret updates.
+        // Batch views must include every store in the batch.
+        if (scope.storeId && !["stores", "commerceCredentials", "orderSyncBatches", "orderSyncBatchItems", "operations", "orderSyncStates"].includes(table.key)) {
+          if (table.key === "adUploadPreviewRows") {
+            conditions.push(`payload->>'uploadId' IN (SELECT id FROM ad_excel_uploads WHERE payload->>'storeId' = ${param(scope.storeId)})`);
+          } else conditions.push(`payload->>'storeId' = ${param(scope.storeId)}`);
+        }
+        const dateField = ({ orderItems: "paymentDate", adCampaignDailyCosts: "reportDate", adExcelUploads: "reportDate",
+          dailySalesUnitProfits: "date", dailyStoreSummaries: "date", dailyFakePurchases: "date" } as Record<string, string>)[table.key];
+        if (dateField && (!scope.dateTables || scope.dateTables.includes(table.key))) {
+          if (scope.dateFrom) conditions.push(`payload->>'${dateField}' >= ${param(scope.dateFrom)}`);
+          if (scope.dateTo) conditions.push(`payload->>'${dateField}' <= ${param(scope.dateTo)}`);
+        }
+        let afterId: string | undefined;
+        for (;;) {
+          const pageValues = [...values, 2000];
+          const pageConditions = [...conditions];
+          if (afterId !== undefined) { pageValues.push(afterId); pageConditions.push(`id > $${pageValues.length}`); }
+          const result = await client.query<{ id: string; payload: unknown }>(
+            `SELECT id, payload FROM ${table.tableName}${pageConditions.length ? ` WHERE ${pageConditions.join(" AND ")}` : ""} ORDER BY id LIMIT $${values.length + 1}`,
+            pageValues,
+          );
+          (snapshot[table.key] as unknown[]).push(...result.rows.map((row) => row.payload));
+          if (result.rows.length < 2000) break;
+          afterId = result.rows.at(-1)!.id;
+        }
+      }
+      await client.query("COMMIT");
+      return snapshot;
+    } catch (error) {
+      await this.rollbackPostgresTransaction(client, error);
+      throw error;
+    } finally { client.release(); }
+  }
 
   async onModuleInit(): Promise<void> {
     if (this.storageMode === "postgres") {
@@ -509,6 +601,110 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
   async assertStatusReadable(): Promise<void> {
     if (this.storageMode === "postgres") await this.getPool().query("SELECT 1");
     else if (this.lastPersistenceError) throw new Error("STORAGE_UNAVAILABLE");
+  }
+
+  async queryLatestActivityDate(storeId: string) {
+    if (!storeId) throw new BadRequestException("storeId is required");
+    const orders = `SELECT o.payload->>'paymentDate' AS date FROM order_items o
+      WHERE o.payload->>'storeId' = $1 AND o.payload->>'saleStatus' = 'SALE'
+      AND NULLIF(o.payload->>'paymentDate', '') IS NOT NULL
+      AND o.payload->>'canonicalSalesUnitId' = ANY(ARRAY(SELECT id FROM canonical_sales_units WHERE payload->>'storeId' = $1))`;
+    const ads = `SELECT a.payload->>'reportDate' AS date FROM ad_campaign_daily_costs a
+      WHERE a.payload->>'storeId' = $1
+      AND a.payload->>'canonicalSalesUnitId' = ANY(ARRAY(SELECT id FROM canonical_sales_units WHERE payload->>'storeId' = $1))
+      AND a.payload->>'sourceUploadId' = ANY(ARRAY(SELECT id FROM ad_excel_uploads
+        WHERE payload->>'storeId' = $1 AND payload->>'isActive' = 'true'
+        AND payload->>'weekdayValidationStatus' = 'PASSED' AND payload->>'state' = 'CONFIRMED'))`;
+    const result = await this.getPool().query<{ latestOrderDate: string | null; latestAdDate: string | null; latestOverlapDate: string | null }>(
+      `SELECT (${orders} ORDER BY o.payload->>'paymentDate' DESC LIMIT 1) AS "latestOrderDate",
+       (${ads} ORDER BY a.payload->>'reportDate' DESC LIMIT 1) AS "latestAdDate",
+       (${ads} AND EXISTS (${orders} AND o.payload->>'paymentDate' = a.payload->>'reportDate')
+        ORDER BY a.payload->>'reportDate' DESC LIMIT 1) AS "latestOverlapDate"`, [storeId],
+    );
+    const row = result.rows[0];
+    return { date: row.latestOverlapDate ?? row.latestOrderDate ?? row.latestAdDate ?? null, ...row };
+  }
+
+  async withOrderSyncBatchPage<T>(query: { id?: string; active?: boolean; page: number; pageSize: number },
+    render: (ids: string[], total: number) => T): Promise<T> {
+    const snapshot = createEmptyDatabase();
+    const client = await this.acquirePostgresClient();
+    let ids: string[] = [];
+    let total = 0;
+    try {
+      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const conditions: string[] = [];
+      const values: unknown[] = [];
+      if (query.id) { values.push(query.id); conditions.push("b.id = $1"); }
+      if (query.active) conditions.push(`EXISTS (
+        SELECT 1 FROM order_sync_batch_items item JOIN operations op ON op.id = item.payload->>'operationId'
+        WHERE item.payload->>'batchId' = b.id AND item.payload->>'eligibility' IS DISTINCT FROM 'SKIPPED'
+          AND op.payload->>'status' IN ('QUEUED', 'RUNNING'))`);
+      const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
+      const count = await client.query<{ total: string }>(`SELECT COUNT(*)::text AS total FROM order_sync_batches b ${where}`, values);
+      total = Number(count.rows[0]?.total ?? 0);
+      const batches = await client.query<{ payload: DatabaseShape["orderSyncBatches"][number] }>(
+        `SELECT b.payload FROM order_sync_batches b ${where} ORDER BY b.payload->>'createdAt' DESC, b.id
+         LIMIT $${values.length + 1} OFFSET $${values.length + 2}`,
+        [...values, query.pageSize, (query.page - 1) * query.pageSize],
+      );
+      snapshot.orderSyncBatches = batches.rows.map((row) => row.payload);
+      ids = snapshot.orderSyncBatches.map((row) => row.id);
+      if (ids.length) {
+        const items = await client.query<{ payload: DatabaseShape["orderSyncBatchItems"][number] }>(
+          "SELECT payload FROM order_sync_batch_items WHERE payload->>'batchId' = ANY($1::text[]) ORDER BY payload->>'storeId', id", [ids],
+        );
+        snapshot.orderSyncBatchItems = items.rows.map((row) => row.payload);
+        const operations = await client.query<{ payload: OperationRecord }>(
+          "SELECT payload FROM operations WHERE id = ANY($1::text[])", [snapshot.orderSyncBatchItems.map((row) => row.operationId).filter(Boolean)],
+        );
+        snapshot.operations = operations.rows.map((row) => row.payload);
+        const states = await client.query<{ payload: DatabaseShape["orderSyncStates"][number] }>(
+          "SELECT payload FROM order_sync_states WHERE payload->>'storeId' = ANY($1::text[])",
+          [[...new Set(snapshot.orderSyncBatchItems.map((row) => row.storeId))]],
+        );
+        snapshot.orderSyncStates = states.rows.map((row) => row.payload);
+      }
+      await client.query("COMMIT");
+    } catch (error) { await this.rollbackPostgresTransaction(client, error); throw error; }
+    finally { client.release(); }
+    return this.snapshotContext.run({ snapshot, raw: this.cloneSnapshot(snapshot) }, () => render(ids, total));
+  }
+
+  async loadSignaturePageContext(storeId: string, signatures: OrderSourceSignature[]): Promise<void> {
+    if (!this.scopedPostgres || !signatures.length) return;
+    const raw = new Map((this.snapshotContext.getStore()?.raw.orderSourceSignatures ?? signatures).map((row) => [row.id, row]));
+    // Sync already maintains these counters atomically with its order chunks.
+    // Only legacy records with absent counters require a compatibility aggregate.
+    const missingCounts = signatures.filter((row) => typeof raw.get(row.id)?.usageCount !== "number").map((row) => row.id);
+    const aggregates = missingCounts.length ? await this.getPool().query<{ id: string; count: string; first_seen: string | null; last_seen: string | null }>(
+      `SELECT payload->>'orderSourceSignatureId' AS id, COUNT(*)::text AS count,
+       MIN(COALESCE(payload->>'paymentDate', payload->>'orderDate', payload->>'createdAt')) AS first_seen,
+       MAX(COALESCE(payload->>'paymentDate', payload->>'orderDate', payload->>'createdAt')) AS last_seen
+       FROM order_items WHERE payload->>'storeId' = $1 AND payload->>'orderSourceSignatureId' = ANY($2::text[]) GROUP BY 1`, [storeId, missingCounts],
+    ) : { rows: [] };
+    const sampleIds = signatures.filter((row) =>
+      (!isMeaningfulName(row.rawProductNameSnapshot, row.rawOptionInfoSnapshot) &&
+        !isMeaningfulName(extractNameFromOptionInfo(row.rawOptionInfoSnapshot ?? ""))) ||
+      !Object.hasOwn(raw.get(row.id) ?? {}, "sampleExternalProductId"),
+    ).map((row) => row.id);
+    const samples = sampleIds.length ? await this.getPool().query<{ payload: OrderItem }>(
+      `SELECT sample.payload FROM unnest($2::text[]) AS signature(id)
+       CROSS JOIN LATERAL (
+         SELECT DISTINCT ON (payload->>'externalProductId', payload->>'rawProductName', payload->>'rawOptionInfo') id, payload
+         FROM order_items WHERE payload->>'storeId' = $1 AND payload->>'orderSourceSignatureId' = signature.id
+         ORDER BY payload->>'externalProductId', payload->>'rawProductName', payload->>'rawOptionInfo', id
+       ) sample ORDER BY sample.id`, [storeId, sampleIds],
+    ) : { rows: [] };
+    this.database.orderItems = samples.rows.map((row) => row.payload);
+    const byId = new Map(aggregates.rows.map((row) => [row.id, row]));
+    for (const signature of signatures) {
+      const stats = byId.get(signature.id);
+      if (!missingCounts.includes(signature.id)) continue;
+      signature.usageCount = Number(stats?.count ?? 0);
+      signature.firstSeenAt = stats?.first_seen ?? signature.firstSeenAt;
+      signature.lastSeenAt = stats?.last_seen ?? signature.lastSeenAt;
+    }
   }
 
   getStorageMode() {
@@ -719,7 +915,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         this.database = draft;
         return result;
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -750,7 +946,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         this.upsertOperationInMemory(normalized);
         return this.cloneSnapshot(normalized);
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -803,7 +999,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         await client.query("COMMIT");
         return recoveredCount;
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -889,7 +1085,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         this.upsertOperationInMemory(leased);
         return this.cloneSnapshot(leased);
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -1017,13 +1213,18 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
     }
 
     const client = await this.acquirePostgresClient();
-    const result = await client.query<{ locked: boolean }>(
-      "SELECT pg_try_advisory_lock(hashtext($1)) AS locked",
-      [lockName],
-    );
-    if (!result.rows[0]?.locked) {
-      client.release();
-      return null;
+    try {
+      const result = await client.query<{ locked: boolean }>(
+        "SELECT pg_try_advisory_lock(hashtext($1)) AS locked",
+        [lockName],
+      );
+      if (!result.rows[0]?.locked) {
+        client.release();
+        return null;
+      }
+    } catch (error) {
+      client.release(true);
+      throw error;
     }
 
     let released = false;
@@ -1036,9 +1237,11 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         released = true;
         try {
           await client.query("SELECT pg_advisory_unlock(hashtext($1))", [lockName]);
-        } finally {
-          client.release();
+        } catch (error) {
+          client.release(true);
+          throw error;
         }
+        client.release();
       },
     };
   }
@@ -1112,6 +1315,13 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
       pagination,
     );
     const rows = await this.getPool().query<{ payload: OrderItem }>(itemsQuery.text, itemsQuery.params);
+    if (this.scopedPostgres && this.snapshotContext.getStore()) {
+      const related = await this.getPool().query<{ payload: DatabaseShape["orders"][number] }>(
+        "SELECT payload FROM orders WHERE id = ANY($1::text[])",
+        [[...new Set(rows.rows.map((row) => row.payload.orderId))]],
+      );
+      this.database.orders = related.rows.map((row) => row.payload);
+    }
 
     return buildPaginationResult(
       rows.rows.map((row) => row.payload),
@@ -1355,10 +1565,12 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
    * Use `write(mutator)` for any change.
    */
   getSnapshot(): DatabaseShape {
+    if (this.scopedPostgres && !this.snapshotContext.getStore()) throw new Error("POSTGRES_SNAPSHOT_SCOPE_REQUIRED");
     return this.database;
   }
 
   write<T>(mutator: (draft: DatabaseShape) => T): T {
+    if (this.scopedPostgres) throw new Error("POSTGRES_REQUIRES_COMMITTED_SCOPED_WRITE");
     const draft = this.cloneSnapshot(this.database);
     const result = mutator(draft);
 
@@ -1416,7 +1628,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
           }
         }
         const result = mutator(draft);
-        await this.persistSnapshotWithStatus(draft, tableKeys, isRegistrationDelta ? baseline : undefined);
+        await this.persistSnapshotWithStatus(draft, tableKeys, this.scopedPostgres || isRegistrationDelta ? baseline : undefined);
         this.database = draft;
         return result;
       });
@@ -1596,7 +1808,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         this.database.auditLogs = mergeRows(this.database.auditLogs, replacement.auditLogs);
         return replacement.result;
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -1660,7 +1872,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         apply(this.database, replacement.purchase, replacement.auditLog);
         return this.cloneSnapshot(replacement.purchase);
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -1714,7 +1926,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
 
         return { salesUnit: this.cloneSnapshot(params.salesUnit) };
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -1804,7 +2016,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
           affectedDates: this.collectAffectedPaymentDates(updatedOrderItems),
         };
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -1959,7 +2171,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
 
         return commitResult;
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -1995,7 +2207,14 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
     }
 
     return this.runPostgresCommitted(async () => {
-      const replacement = this.buildDailyProfitSummaryReplacement(this.database, {
+      // Upload/mapping callers may only have a small admission snapshot. Always
+      // calculate from committed rows for these dates, never from unloaded arrays.
+      const calculationSnapshot = this.scopedPostgres
+        ? this.normalizeSnapshot(await this.readScopedSnapshot({
+          tables: PROFIT_TABLES, storeId: params.storeId, dateFrom: dates[0], dateTo: dates[dates.length - 1],
+        }), false)
+        : this.database;
+      const replacement = this.buildDailyProfitSummaryReplacement(calculationSnapshot, {
         storeId: params.storeId,
         dates,
         buildReplacement: params.buildReplacement,
@@ -2023,7 +2242,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         });
         return replacement.result;
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -2052,7 +2271,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         await client.query("COMMIT");
         this.removeDailyProfitSummaryRowsFromSnapshot(this.database, params.storeId, dates);
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -2143,7 +2362,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         this.upsertOperationInMemory(next);
         return this.cloneSnapshot(next);
       } catch (error) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await this.rollbackPostgresTransaction(client, error);
         throw error;
       } finally {
         client.release();
@@ -2320,6 +2539,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
   }
 
   private upsertOperationInMemory(operation: OperationRecord) {
+    if (this.scopedPostgres && !this.snapshotContext.getStore()) return;
     const normalized = this.normalizeOperationRecord(operation);
     const index = this.database.operations.findIndex((item) => item.id === normalized.id);
     if (index === -1) {
@@ -2836,38 +3056,36 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
       : "ORDER_SYNC";
   }
 
-  private async initializePostgresStorage() {
-    const startedAt = Date.now();
-    this.ensureFileStorageReady();
-
-    this.pool = new Pool({
+  private createPostgresPool(): Pool {
+    return new Pool({
       connectionString: process.env.DATABASE_URL,
       max: 4,
       connectionTimeoutMillis: 10_000,
       statement_timeout: 30_000,
+      // A server-side timeout cannot deliver its error over a stalled connection.
+      query_timeout: 45_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
       lock_timeout: 10_000,
     });
+  }
+
+  private async initializePostgresStorage(prepare = false) {
+    const startedAt = Date.now();
+    this.pool = this.createPostgresPool();
     this.pool.on("error", (error) => {
       console.error(`[DatabaseService] PostgreSQL idle client error: ${this.getErrorMessage(error)}`);
     });
 
     await this.pool.query("SELECT 1");
-    await this.ensurePostgresSchema();
-    console.log(`[Startup] Database schema ready (${Date.now() - startedAt} ms)`);
-
-    const loadStartedAt = Date.now();
-    const loaded = await this.loadSnapshotFromPostgres();
-    console.log(`[Startup] Database snapshot loaded (${Date.now() - loadStartedAt} ms)`);
-    if (this.isEmptySnapshot(loaded)) {
-      const legacy = this.loadSnapshotFromFile();
-      if (!this.isEmptySnapshot(legacy)) {
-        await this.persistSnapshotToPostgres(legacy, { includeQueueOwnedTables: true });
-        this.database = legacy;
-        return;
-      }
+    if (prepare) { await this.ensurePostgresSchema(); return; }
+    const ready = await this.pool.query<{ value: { version?: number } }>("SELECT value FROM storage_metadata WHERE key = 'schema_ready'");
+    if (ready.rows[0]?.value?.version !== POSTGRES_SCHEMA_VERSION) {
+      throw new Error("Database schema needs preparation. Run npm run db:prepare before starting the app.");
     }
-
-    this.database = loaded;
+    console.log(`[Startup] Database schema ready (${Date.now() - startedAt} ms)`);
+    this.scopedPostgres = true;
+    console.log("[Startup] PostgreSQL ready; historical rows are queried per request (no snapshot preload)");
   }
 
   private async ensurePostgresSchema() {
@@ -3014,35 +3232,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
     return typeof error === "object" && error !== null && "code" in error && error.code === "23505";
   }
 
-  private async loadSnapshotFromPostgres(): Promise<DatabaseShape> {
-    const snapshot = createEmptyDatabase();
-    const pool = this.getPool();
-
-    // Bound reads to the existing four-connection pool. Wait for every worker
-    // before normalizing or propagating an error from a failed read.
-    let nextTable = 0;
-    const workers = await Promise.allSettled(Array.from({ length: 4 }, async () => {
-      while (nextTable < STORAGE_TABLES.length) {
-        const table = STORAGE_TABLES[nextTable++];
-        const startedAt = Date.now();
-        const result = await pool.query<{ payload: unknown }>(
-          `SELECT payload FROM ${table.tableName} ORDER BY id`,
-        );
-        (snapshot[table.key] as unknown[]) = result.rows.map((row) => row.payload);
-        console.log(`[Startup] Loaded ${table.tableName}: ${result.rows.length} rows (${Date.now() - startedAt} ms)`);
-      }
-    }));
-    const failed = workers.find((worker) => worker.status === "rejected");
-    if (failed?.status === "rejected") throw failed.reason;
-
-    return this.normalizeSnapshot(snapshot);
-  }
-
-  private isEmptySnapshot(snapshot: DatabaseShape) {
-    return STORAGE_TABLES.every((table) => snapshot[table.key].length === 0);
-  }
-
-  private normalizeSnapshot(snapshot: DatabaseShape): DatabaseShape {
+  private normalizeSnapshot(snapshot: DatabaseShape, repairHistory = true): DatabaseShape {
     const normalized = {
       ...createEmptyDatabase(),
       ...this.cloneSnapshot(snapshot),
@@ -3091,8 +3281,10 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
       lastAutoMappedAt: item.lastAutoMappedAt ?? null,
       mappingRuleHash: item.mappingRuleHash ?? null,
     }));
-    this.rebuildOrderSourceSignatureSummaries(normalized);
-    this.normalizeAdCampaignSignatures(normalized);
+    if (repairHistory) {
+      this.rebuildOrderSourceSignatureSummaries(normalized);
+      this.normalizeAdCampaignSignatures(normalized);
+    }
     normalized.operations = normalized.operations.map((operation) => this.normalizeOperationRecord(operation));
 
     return normalized;
@@ -3392,6 +3584,20 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
     return error instanceof Error ? error.message : String(error);
   }
 
+  private async rollbackPostgresTransaction(client: PoolClient, error: unknown): Promise<void> {
+    // pg reports a read timeout before it receives the server's reply. Discard
+    // that connection so neither ROLLBACK nor the next writer waits behind it.
+    if (error instanceof Error && error.message === "Query read timeout") {
+      client.release(true);
+      return;
+    }
+    try {
+      await client.query("ROLLBACK");
+    } catch {
+      client.release(true);
+    }
+  }
+
   private async acquirePostgresClient(): Promise<PoolClient> {
     const client = await this.getPool().connect();
     if (typeof client.on !== "function") {
@@ -3448,16 +3654,47 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         const rows = snapshot[table.key] as Array<{ id: string }>;
         if (options.deltaBaseline) {
           const previous = new Map((options.deltaBaseline[table.key] as Array<{ id: string }>).map((row) => [row.id, row]));
-          // Product registration never removes records. Only send appended or changed rows.
-          await this.upsertTableRows(client, table, rows.filter((row) => !isDeepStrictEqual(row, previous.get(row.id))));
+          const changed = rows.filter((row) => !isDeepStrictEqual(row, previous.get(row.id)));
+          const ids = new Set(rows.map((row) => row.id));
+          const removed = this.scopedPostgres ? [...previous.keys()].filter((id) => !ids.has(id)) : [];
+          if (this.scopedPostgres && (changed.length || removed.length)) {
+            const context = this.snapshotContext.getStore();
+            if (!context) throw new Error("POSTGRES_SNAPSHOT_SCOPE_REQUIRED");
+            const expected = new Map((context.raw[table.key] as Array<{ id: string }>).map((row) => [row.id, row]));
+            const affectedIds = [...changed.map((row) => row.id), ...removed].sort();
+            const locked = await client.query<{ id: string; payload: unknown }>(
+              `SELECT id, payload FROM ${table.tableName} WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE`, [affectedIds],
+            );
+            const current = new Map(locked.rows.map((row) => [row.id, row.payload]));
+            if (affectedIds.some((id) => !isDeepStrictEqual(expected.get(id), current.get(id)))) {
+              throw new ConflictException("다른 작업이 데이터를 변경했습니다. 새로고침 후 다시 시도해 주세요.");
+            }
+          }
+          await this.upsertTableRows(client, table, changed);
+          // Absence outside the loaded scope NEVER means deletion.
+          if (removed.length) await client.query(`DELETE FROM ${table.tableName} WHERE id = ANY($1::text[])`, [removed]);
         } else {
           await this.persistTableRowsIncrementally(client, table, rows);
         }
       }
 
       await client.query("COMMIT");
+      if (this.scopedPostgres && options.deltaBaseline) {
+        const context = this.snapshotContext.getStore()!;
+        for (const table of STORAGE_TABLES) {
+          if (options.tableKeys && !options.tableKeys.includes(table.key)) continue;
+          if (table.queueOwned && !options.includeQueueOwnedTables) continue;
+          const previous = new Map((options.deltaBaseline[table.key] as Array<{ id: string }>).map((row) => [row.id, row]));
+          const rows = snapshot[table.key] as Array<{ id: string }>;
+          const current = new Map(rows.map((row) => [row.id, row]));
+          const raw = new Map((context.raw[table.key] as Array<{ id: string }>).map((row) => [row.id, row]));
+          for (const [id, row] of current) if (!isDeepStrictEqual(row, previous.get(id))) raw.set(id, this.cloneSnapshot(row));
+          for (const id of previous.keys()) if (!current.has(id)) raw.delete(id);
+          (context.raw[table.key] as unknown[]) = [...raw.values()];
+        }
+      }
     } catch (error) {
-      await client.query("ROLLBACK");
+      await this.rollbackPostgresTransaction(client, error);
       throw error;
     } finally {
       client.release();

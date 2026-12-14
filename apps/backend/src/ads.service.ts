@@ -578,7 +578,7 @@ export class AdsService implements OnModuleInit {
     const snapshot = this.databaseService.getSnapshot();
     const items = snapshot.adExcelUploads
       .filter((item) => item.storeId === storeId && item.state !== "DELETED")
-      .sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id))
       .map((item) => ({
         uploadId: item.id,
         reportDate: item.reportDate,
