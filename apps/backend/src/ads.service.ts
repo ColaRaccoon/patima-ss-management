@@ -575,11 +575,7 @@ export class AdsService implements OnModuleInit {
   }
 
   listUploads(storeId: string, page?: number, pageSize?: number) {
-    const snapshot = this.databaseService.getSnapshot();
-    const items = snapshot.adExcelUploads
-      .filter((item) => item.storeId === storeId && item.state !== "DELETED")
-      .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id))
-      .map((item) => ({
+    const formatRow = (item: import("@patima/shared").AdExcelUpload) => ({
         uploadId: item.id,
         reportDate: item.reportDate,
         detectedWeekday: item.detectedWeekday,
@@ -591,7 +587,16 @@ export class AdsService implements OnModuleInit {
         previewExpiresAt: item.previewExpiresAt,
         ruleSnapshotHash: item.previewRuleSnapshotHash,
         overrideSnapshotHash: item.previewOverrideSnapshotHash,
-      }));
+      });
+    if (this.databaseService.usesScopedPostgres?.()) {
+      return this.databaseService.queryAdPage("adExcelUploads", { storeId, page, pageSize }).then(result =>
+        formatApiSuccess({ ...result, items: result.items.map(formatRow) }));
+    }
+    const snapshot = this.databaseService.getSnapshot();
+    const items = snapshot.adExcelUploads
+      .filter((item) => item.storeId === storeId && item.state !== "DELETED")
+      .sort((left, right) => right.createdAt.localeCompare(left.createdAt) || left.id.localeCompare(right.id))
+      .map(formatRow);
     return formatApiSuccess(paginate(items, page, pageSize));
   }
 
@@ -841,6 +846,18 @@ export class AdsService implements OnModuleInit {
     page?: number;
     pageSize?: number;
   }) {
+    const formatRow = (item: import("@patima/shared").AdCampaignDailyCost) => ({
+        ...item,
+        campaignName: repairMojibakeText(item.campaignName),
+        weekday: repairMojibakeText(item.weekday),
+        adType: repairMojibakeText(item.adType),
+        status: repairMojibakeText(item.status),
+        reasonNote: repairMojibakeText(item.reasonNote),
+      });
+    if (this.databaseService.usesScopedPostgres?.()) {
+      return this.databaseService.queryAdPage("adCampaignDailyCosts", query).then(result =>
+        formatApiSuccess({ ...result, items: result.items.map(formatRow) }));
+    }
     const snapshot = this.databaseService.getSnapshot();
     const activeUploadIds = getActiveConfirmedUploadIds(
       snapshot,
@@ -864,15 +881,7 @@ export class AdsService implements OnModuleInit {
           : true,
       )
       .sort((left, right) => right.reportDate.localeCompare(left.reportDate))
-      .map((item) => ({
-        ...item,
-        campaignName: repairMojibakeText(item.campaignName),
-        weekday: repairMojibakeText(item.weekday),
-        adType: repairMojibakeText(item.adType),
-        status: repairMojibakeText(item.status),
-        reasonNote: repairMojibakeText(item.reasonNote),
-      }));
-
+      .map(formatRow);
     return formatApiSuccess(paginate(items, query.page, query.pageSize));
   }
 

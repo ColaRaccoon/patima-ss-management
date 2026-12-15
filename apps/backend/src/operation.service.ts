@@ -8,6 +8,7 @@ import {
   OperationStatus,
   OperationType,
 } from "@patima/shared";
+import { workerSnapshotScope } from "./snapshot-scope";
 import { AuditLogService } from "./audit-log.service";
 import { OrderSyncBatchService } from "./order-sync-batch.service";
 import { DatabaseService } from "./database.service";
@@ -262,7 +263,7 @@ export class OperationService {
 
     try {
       if (this.databaseService.usesScopedPostgres?.()) {
-        await this.databaseService.withSnapshot({ storeId: operation.storeId }, () => this.runOperation(operation));
+        await this.databaseService.withSnapshot(workerSnapshotScope(operation), () => this.runOperation(operation));
       } else await this.runOperation(operation);
     } finally {
       await lock.release();

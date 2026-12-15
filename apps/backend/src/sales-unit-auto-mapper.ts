@@ -1,3 +1,4 @@
+import type { MappingEvidence } from "./database.service";
 import {
   CanonicalSalesUnit,
   DatabaseShape,
@@ -261,6 +262,7 @@ const recalculateOrderMappings = (
   database: DatabaseShape,
   storeId: string,
   options?: {
+    evidence?: MappingEvidence[];
     signatureIds?: Set<string> | string[] | null;
     orderItemIds?: Set<string> | string[] | null;
   },
@@ -315,7 +317,7 @@ const recalculateOrderMappings = (
     signature.lastAutoMappedAt = timestamp;
     signature.updatedAt = timestamp;
   };
-  const assignable = (unitId: string, item: OrderItem): boolean => {
+  const assignable = (unitId: string, item: MappingEvidence): boolean => {
     const unit = salesUnitsById.get(unitId);
     if (
       !unit ||
@@ -450,7 +452,7 @@ const recalculateOrderMappings = (
   const inferenceSignatureIds =
     targetSignatureIds ?? new Set(signaturesById.keys());
   const signatureItemMappings = new Map<string, Set<string>>();
-  for (const item of database.orderItems) {
+  for (const item of options?.evidence ? [...database.orderItems, ...options.evidence] : database.orderItems) {
     const signatureId = item.orderSourceSignatureId;
     if (
       item.storeId !== storeId ||
@@ -520,11 +522,13 @@ export const recalculateOrderMappingsForTouchedItems = (
   database: DatabaseShape,
   params: {
     storeId: string;
+    evidence?: MappingEvidence[];
     signatureIds: Set<string> | string[];
     orderItemIds: Set<string> | string[];
   },
 ): void => {
   recalculateOrderMappings(database, params.storeId, {
+    evidence: params.evidence,
     signatureIds: params.signatureIds,
     orderItemIds: params.orderItemIds,
   });

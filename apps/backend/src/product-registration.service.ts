@@ -1,3 +1,4 @@
+import { productMappingScope } from "./snapshot-scope";
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import type { CanonicalSalesUnit, DatabaseShape } from "@patima/shared";
 import { recalculateAdMappingsForStore } from "./ad-mapping-engine";
@@ -354,7 +355,10 @@ export class ProductRegistrationService {
     const rows = input.configurations;
     if (!Array.isArray(rows)) badInput("configurations", "판매 구성 입력을 확인해 주세요.");
 
-    const result = await this.databaseService.commitProductRegistration(storeId, (draft) => {
+    // Validate the edit on a small snapshot first. Only changes to the matching
+    // rules require replaying historical mappings. No write precedes escalation.
+    const needsMapping = new Error("PRODUCT_MAPPING_REQUIRED");
+    const save = (full: boolean) => this.databaseService.commitProductRegistration(storeId, (draft) => {
       this.storeService.ensureWritable(storeId);
       const { root, children, fields, settings, version: latest } = editSnapshot(draft, storeId, salesUnitId, date);
       if (version !== latest || rows.length !== children.length) {
@@ -420,6 +424,7 @@ export class ProductRegistrationService {
         }
       }
 
+      if (!full && mappingChanged) throw needsMapping;
       const dates = new Set<string>();
       const affects = (id: string | null, dateValue: string) =>
         id && (renamed.has(id) || (costDates.has(id) && dateValue >= costDates.get(id)!));
@@ -446,8 +451,20 @@ export class ProductRegistrationService {
           afterJson: { updatedIds, changedCostIds: [...costDates.keys()] },
         });
       }
-      return { salesUnitId: root.id, dates: [...dates] };
+      return { salesUnitId: root.id, dates: [...dates], costDates: full ? [] : [...costDates] };
     });
+    const result = await save(!this.databaseService.usesScopedPostgres?.()).catch(error => {
+      if (error !== needsMapping) throw error;
+      return this.databaseService.withSnapshot(productMappingScope(storeId), () => save(true));
+    });
+    if (result.costDates.length) {
+      try {
+        result.dates = await this.databaseService.costChangeDates(storeId, result.costDates);
+      } catch {
+        // The product and its audit entry have already committed.
+        return formatApiSuccess({ salesUnitId: result.salesUnitId, recalculationPending: true });
+      }
+    }
     const recalculationPending = result.dates.length > 0 && !(await this.profitSummaryService.refreshStoreDateListBestEffort({
       storeId,
       dates: result.dates,

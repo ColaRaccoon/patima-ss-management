@@ -214,7 +214,7 @@ export class OrderSyncBatchService {
       }
       if (!stores.some((store) => store.isActive)) batch.finishedAt = now;
       return batch.id;
-    });
+    }, undefined, undefined, undefined, { key, sourceId: retryOfBatchId });
     return this.get(id);
   }
 

@@ -1,3 +1,4 @@
+import { orderUsageMigration } from "./order-usage";
 import { BadRequestException, ConflictException, Injectable, NotFoundException, OnApplicationShutdown, OnModuleInit } from "@nestjs/common";
 import {
   AdCampaignDailyCost,
@@ -257,6 +258,9 @@ export const POSTGRES_SCHEMA_VERSION = 4;
 export const POSTGRES_UPSERT_BATCH_SIZE = 500;
 
 const POSTGRES_JSONB_INDEXES: PostgresJsonbIndex[] = [
+  { name: "idx_order_items_cost_period", sql: "CREATE INDEX IF NOT EXISTS idx_order_items_cost_period ON order_items ((payload->>'storeId'), (payload->>'canonicalSalesUnitId'), (payload->>'paymentDate'))" },
+  { name: "idx_order_items_with_raw", sql: "CREATE INDEX IF NOT EXISTS idx_order_items_with_raw ON order_items ((payload->>'storeId')) WHERE payload->>'rawPayload' IS NOT NULL" },
+  { name: "idx_orders_with_raw", sql: "CREATE INDEX IF NOT EXISTS idx_orders_with_raw ON orders ((payload->>'storeId')) WHERE payload->>'rawPayload' IS NOT NULL" },
   {
     name: "idx_orders_store_external",
     sql: `CREATE INDEX IF NOT EXISTS idx_orders_store_external
@@ -475,8 +479,15 @@ const toStableJsonValue = (value: unknown): unknown => {
 
 export const stableStringify = (value: unknown): string => JSON.stringify(toStableJsonValue(value)) ?? "null";
 
+export type MappingEvidence = Pick<OrderItem, "storeId" | "orderSourceSignatureId" | "canonicalSalesUnitId" | "paymentDate">;
+
 export const hashPayload = (payload: unknown): string =>
   createHash("sha256").update(stableStringify(payload)).digest("hex");
+
+// Mapping decisions depend only on these fields. Keep paymentDate in the key:
+// deactivation, applied costs and the list of affected profit days depend on it.
+const mappingFields = ["storeId", "orderSourceSignatureId", "canonicalSalesUnitId", "paymentDate",
+  "externalProductId", "optionCode", "optionManageCode", "rawOptionInfo", "rawProductName", "productId"] as const;
 
 @Injectable()
 export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
@@ -505,23 +516,117 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
   async preparePostgresSchema(): Promise<void> {
     if (this.storageMode !== "postgres") throw new Error("DATABASE_URL is required");
     await this.initializePostgresStorage(true);
+    const client = await this.acquirePostgresClient();
+    try {
+      await client.query("BEGIN");
+      await client.query("SET LOCAL statement_timeout = '5min'");
+      await client.query(orderUsageMigration());
+      await client.query("COMMIT");
+    } catch (error) {
+      await this.rollbackPostgresTransaction(client, error);
+      throw error;
+    } finally { client.release(); }
+  }
+
+  private readonly mappingMembers = new WeakMap<DatabaseShape, Map<string, string[]>>();
+
+  mappedOrderCount(storeId: string) {
+    const context = this.snapshotContext.getStore();
+    const members = context && this.mappingMembers.get(context.raw);
+    return this.database.orderItems.reduce((total, row) =>
+      total + (row.storeId === storeId ? members?.get(row.id)?.length ?? 1 : 0), 0);
+  }
+
+  private readonly costCounts = new WeakMap<DatabaseShape, Map<string, number>>();
+
+  costAppliedCount(id: string) {
+    return this.costCounts.get(this.database)?.get(id);
+  }
+
+  async costChangeDates(storeId: string, changes: [string, string][]): Promise<string[]> {
+    const installed = await this.getPool().query("SELECT to_regclass('order_unit_daily_usage') AS relation");
+    const source = installed.rows[0].relation
+      ? "SELECT i.paid AS day FROM changes c JOIN order_unit_daily_usage i ON i.unit_id=c.unit AND i.paid>=c.first_day WHERE i.store_id=$1 AND i.quantity>0"
+      : "SELECT i.payload->>'paymentDate' AS day FROM changes c JOIN order_items i ON i.payload->>'canonicalSalesUnitId'=c.unit AND i.payload->>'paymentDate'>=c.first_day WHERE i.payload->>'storeId'=$1";
+    const result = await this.getPool().query(
+      `WITH changes AS (SELECT * FROM unnest($2::text[], $3::text[]) AS c(unit, first_day))
+       ${source}
+       UNION SELECT a.payload->>'reportDate' FROM changes c JOIN ad_campaign_daily_costs a
+         ON a.payload->>'canonicalSalesUnitId'=c.unit AND a.payload->>'reportDate'>=c.first_day
+         WHERE a.payload->>'storeId'=$1`, [storeId, changes.map(([unit]) => unit), changes.map(([,date]) => date)]);
+    return result.rows.map(row => row.day);
+  }
+
+  async knownProfitDates(storeId: string, from: string): Promise<string[]> {
+    const result = await this.getPool().query(
+      `SELECT payload->>'date' AS date FROM daily_store_summaries WHERE payload->>'storeId'=$1 AND payload->>'date'>=$2
+       UNION SELECT payload->>'paymentDate' FROM order_items WHERE payload->>'storeId'=$1 AND payload->>'paymentDate'>=$2
+       UNION SELECT payload->>'reportDate' FROM ad_campaign_daily_costs WHERE payload->>'storeId'=$1 AND payload->>'reportDate'>=$2 ORDER BY date`,
+      [storeId, from]);
+    return result.rows.map(row => row.date);
+  }
+
+  async syncProductOrderIds(storeId: string): Promise<string[]> {
+    const result = await this.getPool().query("SELECT payload->>'externalProductOrderId' AS id FROM order_items WHERE payload->>'storeId'=$1", [storeId]);
+    return result.rows.map(row => row.id);
+  }
+
+  async retentionIds(storeId: string) {
+    const lookup = async (table: string, field: string) => {
+      const result = await this.getPool().query<{ id: string }>(
+        "SELECT payload->>'" + field + "' AS id FROM " + table + " WHERE payload->>'storeId'=$1 AND payload->>'rawPayload' IS NOT NULL", [storeId]);
+      return new Set(result.rows.map(row => row.id));
+    };
+    return { orderIds: await lookup("orders", "externalOrderId"), itemIds: await lookup("order_items", "externalProductOrderId") };
   }
 
   async withSnapshot<T>(scope: SnapshotScope, action: () => Promise<T> | T): Promise<T> {
     if (!this.scopedPostgres) return action();
     const raw = await this.readScopedSnapshot(scope);
     const snapshot = this.normalizeSnapshot(raw, false);
+    const counts = this.costCounts.get(raw);
+    if (counts) this.costCounts.set(snapshot, counts);
     return this.snapshotContext.run({ snapshot, raw }, action);
   }
 
-  private async readScopedSnapshot(scope: SnapshotScope): Promise<DatabaseShape> {
+  private async readScopedSnapshot(scope: SnapshotScope, transaction?: PoolClient): Promise<DatabaseShape> {
     const snapshot = createEmptyDatabase();
-    const tables = STORAGE_TABLES.filter((table) => !scope.tables || scope.tables.includes(table.key));
+    if (!Array.isArray(scope.tables) || scope.tables.includes("orders")) throw new Error("UNBOUNDED_SNAPSHOT");
+    if (scope.tables.includes("orderItems") && !(scope.storeId || scope.owner)) throw new BadRequestException("STORE_ID_REQUIRED");
+    if (scope.tables.includes("orderItems") && !(scope.mappingGroups || scope.costUsageOnly || scope.syncRecovery ||
+      scope.dates?.length || (scope.dateFrom && scope.dateTo && (!scope.dateTables || scope.dateTables.includes("orderItems"))))) {
+      throw new Error("UNBOUNDED_ORDER_ITEMS");
+    }
+    const tables = STORAGE_TABLES.filter((table) => scope.tables.includes(table.key));
     if (!tables.length) return snapshot;
-    const client = await this.acquirePostgresClient();
+    const client = transaction ?? await this.acquirePostgresClient();
     try {
-      await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      if (!transaction) await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      if (scope.owner) {
+        const ownerTable = STORAGE_TABLES.find(t => t.tableName === scope.owner!.table);
+        if (!ownerTable) throw new Error("INVALID_SCOPE_OWNER");
+        const owner = await client.query("SELECT payload->>'storeId' AS store FROM " + ownerTable.tableName + " WHERE id=$1", [scope.owner.id]);
+        scope = { ...scope, storeId: owner.rows[0]?.store ?? "__missing_store__" };
+      }
       for (const table of tables) {
+        if (table.key === "orderItems" && scope.mappingGroups) {
+          if (!scope.storeId) throw new Error("MAPPING_STORE_REQUIRED");
+          const fields = mappingFields.map(key => 'r."' + key + '"').join(", ");
+          const columns = mappingFields.map(key => '"' + key + '" text').join(", ");
+          const groups = await client.query<{ fields: Array<string | null>; ids: string[] }>(
+            "SELECT ARRAY[" + fields + "] AS fields, array_agg(id ORDER BY id) AS ids " +
+            "FROM order_items CROSS JOIN LATERAL jsonb_to_record(payload) AS r(" + columns + ") " +
+            "WHERE payload->>'storeId'=$1 GROUP BY 1 ORDER BY min(id)", [scope.storeId]);
+          const members = new Map<string, string[]>();
+          for (const group of groups.rows) {
+            const id = group.ids[0];
+            members.set(id, group.ids);
+            const values = Object.fromEntries(mappingFields.map((key, i) => [key, group.fields[i]]));
+            snapshot.orderItems.push({ ...values, id } as OrderItem);
+          }
+          this.mappingMembers.set(snapshot, members);
+          continue;
+        }
         if (table.key === "orderItems" && scope.costUsageOnly) {
           const evidence = await client.query<{ payload: OrderItem }>(
             `WITH root AS (SELECT COALESCE(NULLIF(payload->>'parentSalesUnitId', ''), id) AS id
@@ -542,8 +647,30 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         }
         const values: unknown[] = [];
         const conditions: string[] = [];
-        if (table.key === "operations" && scope.activeOperationsOnly) conditions.push("payload->>'status' IN ('QUEUED', 'RUNNING')");
         const param = (value: unknown) => { values.push(value); return `$${values.length}`; };
+        if (table.key === "operations" && scope.activeOperationsOnly) {
+          const predicates = ["payload->>'status' IN ('QUEUED', 'RUNNING')"];
+          if (scope.operationId) predicates.push("id = " + param(scope.operationId));
+          if (scope.batchId) predicates.push("id IN (SELECT payload->>'operationId' FROM order_sync_batch_items WHERE payload->>'batchId' = " + param(scope.batchId) + ")");
+          conditions.push("(" + predicates.join(" OR ") + ")");
+        }
+        if (table.key === "orderSyncBatches") conditions.push("id = " + param(scope.batchId ?? ""));
+        if (table.key === "orderSyncBatchItems") conditions.push("payload->>'batchId' = " + param(scope.batchId ?? ""));
+        if (table.key === "auditLogs") conditions.push("payload->>'targetId' = " + param(scope.auditTarget ?? ""));
+        if (table.key === "adUploadPreviewRows") conditions.push("payload->>'uploadId' = " + param(scope.uploadId ?? ""));
+        if (table.key === "adExcelUploads" && scope.uploadId !== undefined) {
+          const upload = param(scope.uploadId);
+          // Confirmation checks duplicates against other uploads for the same day.
+          conditions.push(scope.operationId
+            ? "payload->>'reportDate' = (SELECT payload->>'reportDate' FROM ad_excel_uploads WHERE id=" + upload + ")"
+            : "id = " + upload);
+        }
+        if (scope.targetIds && (table.key === "orderSourceSignatures" || table.key === "adCampaignDailyCosts")) {
+          conditions.push("id = ANY(" + param(scope.targetIds) + "::text[])");
+        }
+        if (table.key === "orderItems" && scope.syncRecovery) {
+          conditions.push("NULLIF(payload->>'canonicalSalesUnitId','') IS NULL AND NULLIF(payload->>'externalProductId','') IS NOT NULL AND payload->>'orderSourceSignatureId' IN (SELECT id FROM order_source_signatures WHERE COALESCE(payload->>'rawProductNameSnapshot','') ~* '^[[:space:]]*($|NAVER_PRODUCT_)')");
+        }
         // Store/credential reads include siblings for shared application-secret updates.
         // Batch views must include every store in the batch.
         if (scope.storeId && !["stores", "commerceCredentials", "orderSyncBatches", "orderSyncBatchItems", "operations", "orderSyncStates"].includes(table.key)) {
@@ -554,6 +681,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         const dateField = ({ orderItems: "paymentDate", adCampaignDailyCosts: "reportDate", adExcelUploads: "reportDate",
           dailySalesUnitProfits: "date", dailyStoreSummaries: "date", dailyFakePurchases: "date" } as Record<string, string>)[table.key];
         if (dateField && (!scope.dateTables || scope.dateTables.includes(table.key))) {
+          if (scope.dates) conditions.push("payload->>'" + dateField + "' = ANY(" + param(scope.dates) + "::text[])");
           if (scope.dateFrom) conditions.push(`payload->>'${dateField}' >= ${param(scope.dateFrom)}`);
           if (scope.dateTo) conditions.push(`payload->>'${dateField}' <= ${param(scope.dateTo)}`);
         }
@@ -571,12 +699,30 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
           afterId = result.rows.at(-1)!.id;
         }
       }
-      await client.query("COMMIT");
+      if (scope.costCounts && snapshot.salesUnitCostSettings.length) {
+        // Existing installations can keep serving requests during migration.
+        const installed = await client.query("SELECT to_regclass('order_unit_daily_usage') AS relation");
+        const usage = await client.query<{ id: string; count: number }>(
+          installed.rows[0].relation ?
+          `SELECT c.id, COALESCE(sum(u.quantity),0)::int AS count FROM sales_unit_cost_settings c
+           LEFT JOIN order_unit_daily_usage u ON u.store_id=c.payload->>'storeId'
+             AND u.unit_id=c.payload->>'canonicalSalesUnitId'
+             AND u.paid>=c.payload->>'effectiveFrom'
+             AND u.paid<=COALESCE(NULLIF(c.payload->>'effectiveTo',''),'infinity')
+           WHERE c.id=ANY($1::text[]) GROUP BY c.id` :
+          `SELECT c.id, (SELECT count(*)::int FROM order_items i WHERE i.payload->>'storeId'=c.payload->>'storeId'
+             AND i.payload->>'canonicalSalesUnitId'=c.payload->>'canonicalSalesUnitId'
+             AND i.payload->>'paymentDate' >= c.payload->>'effectiveFrom'
+             AND i.payload->>'paymentDate' <= COALESCE(NULLIF(c.payload->>'effectiveTo',''), 'infinity')) AS count
+           FROM sales_unit_cost_settings c WHERE c.id=ANY($1::text[])`, [snapshot.salesUnitCostSettings.map(row => row.id)]);
+        this.costCounts.set(snapshot, new Map(usage.rows.map(row => [row.id, row.count])));
+      }
+      if (!transaction) await client.query("COMMIT");
       return snapshot;
     } catch (error) {
-      await this.rollbackPostgresTransaction(client, error);
+      if (!transaction) await this.rollbackPostgresTransaction(client, error);
       throw error;
-    } finally { client.release(); }
+    } finally { if (!transaction) client.release(); }
   }
 
   async onModuleInit(): Promise<void> {
@@ -784,10 +930,11 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
 
   /** Serialize queue-owned writes with normal snapshot commits; publish memory only after COMMIT. */
   async commitOrderSync<T>(
-    mutator: (draft: DatabaseShape) => T,
+    mutator: (draft: DatabaseShape, evidence?: (ids: Set<string>) => Promise<MappingEvidence[]>) => T,
     fence?: { id: string; owner: string; attempt: number },
     storeId?: string,
     scope?: { orderIds: Set<string>; itemIds: Set<string> },
+    admission?: { key: string; sourceId?: string },
   ): Promise<T> {
     const checkFence = (draft: DatabaseShape) => {
       if (!fence) return;
@@ -831,10 +978,18 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
             : []),
         ];
         const draft = { ...this.database };
+        if (this.scopedPostgres && storeId && scope) {
+          // Changes may reference payments outside the requested date range.
+          // Match the actual Naver IDs in this chunk under the writer lock.
+          const orders = await client.query("SELECT payload FROM orders WHERE payload->>'storeId'=$1 AND payload->>'externalOrderId'=ANY($2::text[]) FOR UPDATE", [storeId, [...scope.orderIds]]);
+          const items = await client.query("SELECT payload FROM order_items WHERE payload->>'storeId'=$1 AND payload->>'externalProductOrderId'=ANY($2::text[]) FOR UPDATE", [storeId, [...scope.itemIds]]);
+          draft.orders = orders.rows.map(row => row.payload);
+          draft.orderItems = items.rows.map(row => row.payload);
+        }
         const writableRows = new Set<unknown>();
         for (const key of keys) {
           (draft[key] as unknown[]) = (
-            this.database[key] as Array<{
+            draft[key] as Array<{
               id: string;
               storeId?: string;
               externalOrderId?: string;
@@ -879,11 +1034,21 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         }
         checkFence(draft);
         // Idempotency lookup must use committed rows under the cross-request transaction lock.
-        if (!fence && !storeId) {
-          const batches = await client.query<{
-            payload: DatabaseShape["orderSyncBatches"][number];
-          }>("SELECT payload FROM order_sync_batches");
-          draft.orderSyncBatches = batches.rows.map((row) => row.payload);
+        if (admission) {
+          const batches = await client.query(
+            "SELECT payload FROM order_sync_batches WHERE payload->>'idempotencyKey' = $1 OR id = $2",
+            [admission.key, admission.sourceId ?? null],
+          );
+          draft.orderSyncBatches = batches.rows.map(row => row.payload);
+          const ids = draft.orderSyncBatches.map(row => row.id);
+          if (ids.length) {
+            const items = await client.query("SELECT payload FROM order_sync_batch_items WHERE payload->>'batchId' = ANY($1::text[]) ORDER BY id", [ids]);
+            draft.orderSyncBatchItems = items.rows.map(row => row.payload);
+            const related = await client.query("SELECT payload FROM operations WHERE id = ANY($1::text[])", [draft.orderSyncBatchItems.map(row => row.operationId)]);
+            const byId = new Map(draft.operations.map(row => [row.id, row]));
+            for (const row of related.rows) byId.set(row.payload.id, row.payload);
+            draft.operations = [...byId.values()];
+          }
         }
         const before = new Map(
           keys.map((key) => [
@@ -897,7 +1062,22 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
           ]),
         );
         const leaseExpiresAt = fence ? draft.operations.find((item) => item.id === fence.id)?.leaseExpiresAt : null;
-        const result = mutator(draft);
+        const loadEvidence = this.scopedPostgres && storeId && scope ? async (ids: Set<string>) => {
+          if (!ids.size) return [];
+          // A unit is assignable before its deactivation date, so only the
+          // earliest payment per candidate outside this chunk is needed.
+          const result = await client.query(
+            `SELECT payload->>'orderSourceSignatureId' AS signature, payload->>'canonicalSalesUnitId' AS unit,
+               min(NULLIF(payload->>'paymentDate','')) AS paid
+             FROM order_items WHERE payload->>'storeId'=$1
+               AND NULLIF(payload->>'canonicalSalesUnitId','') IS NOT NULL
+               AND payload->>'orderSourceSignatureId'=ANY($2::text[])
+               AND NOT (payload->>'externalProductOrderId'=ANY($3::text[])) GROUP BY 1,2`,
+            [storeId, [...ids], [...scope.itemIds]]);
+          return result.rows.map(row => ({ storeId, orderSourceSignatureId: row.signature,
+            canonicalSalesUnitId: row.unit, paymentDate: row.paid }));
+        } : undefined;
+        const result = await mutator(draft, loadEvidence);
         for (const key of keys) {
           const table = STORAGE_TABLES.find(
             (candidate) => candidate.key === key,
@@ -1330,10 +1510,40 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
     );
   }
 
+  async queryAdPage<K extends "adExcelUploads" | "adCampaignDailyCosts">(
+    key: K, query: AdCampaignSignatureListQuery,
+  ): Promise<PaginationResult<DatabaseShape[K][number]>> {
+    const page = normalizePagination(query.page, query.pageSize);
+    const uploads = key === "adExcelUploads";
+    const table = uploads ? "ad_excel_uploads" : "ad_campaign_daily_costs";
+    const sort = uploads ? "createdAt" : "reportDate";
+    const builder = createSqlBuilder();
+    builder.addCondition("a.payload->>'storeId' = {param}", query.storeId);
+    if (uploads) builder.addCondition("a.payload->>'state' IS DISTINCT FROM 'DELETED'");
+    else {
+      builder.addCondition(`EXISTS (SELECT 1 FROM ad_excel_uploads u WHERE u.id=a.payload->>'sourceUploadId'
+        AND u.payload->>'storeId'=a.payload->>'storeId' AND u.payload->>'isActive'='true'
+        AND u.payload->>'weekdayValidationStatus'='PASSED' AND u.payload->>'state'='CONFIRMED')`);
+      if (query.dateFrom && query.dateTo) {
+        builder.addCondition("a.payload->>'reportDate' >= {param}", query.dateFrom);
+        builder.addCondition("a.payload->>'reportDate' <= {param}", query.dateTo);
+      }
+      if (query.mappingStatus && query.mappingStatus !== "ALL")
+        builder.addCondition(adCampaignMappingStatusSql("a") + " = {param}", query.mappingStatus);
+    }
+    const sql = builder.buildPaginated("SELECT * FROM matches ORDER BY sort_value DESC, id", page);
+    const result = await this.getPool().query(
+      `WITH matches AS MATERIALIZED (SELECT a.id, a.payload->>'${sort}' AS sort_value FROM ${table} a ${builder.whereClause()}),
+         page AS (${sql.text})
+       SELECT counts.total, a.payload FROM (SELECT count(*)::int AS total FROM matches) counts
+       LEFT JOIN page ON TRUE LEFT JOIN ${table} a ON a.id=page.id ORDER BY page.sort_value DESC, page.id`, sql.params);
+    return buildPaginationResult(result.rows.flatMap(row => row.payload ? [row.payload] : []), result.rows[0].total, page);
+  }
+
   async queryAdCampaignSignatures(
     query: AdCampaignSignatureListQuery,
   ): Promise<PaginationResult<AdCampaignSignatureQueryItem>> {
-    if (this.storageMode !== "postgres" || (query.q ? HANGUL_REGEX.test(query.q) : false)) {
+    if (this.storageMode !== "postgres" || (!this.scopedPostgres && query.q && HANGUL_REGEX.test(query.q))) {
       return this.queryAdCampaignSignaturesFromSnapshot(query);
     }
 
@@ -1362,6 +1572,15 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
           "signatures.payload->>'lastSeenDate'",
         ].map((field) => `LOWER(COALESCE(${field}, '')) LIKE ${pattern} ESCAPE '\\'`)
       : [];
+    if (keyword && HANGUL_REGEX.test(keyword)) {
+      // Legacy mis-decoded text must be repaired in JS. Only read signature
+      // metadata; aggregation, filtering by active upload and paging stay in SQL.
+      const repaired = this.database.adCampaignSignatures.filter(row =>
+        [row.campaignNameSnapshot, row.reasonNote].some(value =>
+          normalizeText(repairMojibakeText(value)).includes(keyword)));
+      // Add the parameter before pagination freezes the parameter list.
+      if (repaired.length) matchesKeyword.push("signatures.id = ANY(" + builder.addParam(repaired.map(row => row.id)) + "::text[])");
+    }
     const dateFilters = [];
     if (query.dateFrom) dateFilters.push(`AND costs.payload->>'reportDate' >= ${builder.addParam(query.dateFrom)}`);
     if (query.dateTo) dateFilters.push(`AND costs.payload->>'reportDate' <= ${builder.addParam(query.dateTo)}`);
@@ -2182,7 +2401,8 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
   async replaceDailyProfitSummariesCommitted<T>(params: {
     storeId: string;
     dates: string[];
-    buildReplacement: (database: DatabaseShape) => DailyProfitSummaryReplacementResult<T>;
+    buildReplacement: (database: DatabaseShape, days?: string[]) => DailyProfitSummaryReplacementResult<T>;
+    combineResults?: (parts: T[]) => T;
   }): Promise<T | null> {
     const dates = this.normalizeCommittedDateList(params.dates);
     if (dates.length === 0) {
@@ -2209,19 +2429,28 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
     return this.runPostgresCommitted(async () => {
       // Upload/mapping callers may only have a small admission snapshot. Always
       // calculate from committed rows for these dates, never from unloaded arrays.
-      const calculationSnapshot = this.scopedPostgres
-        ? this.normalizeSnapshot(await this.readScopedSnapshot({
-          tables: PROFIT_TABLES, storeId: params.storeId, dateFrom: dates[0], dateTo: dates[dates.length - 1],
-        }), false)
-        : this.database;
-      const replacement = this.buildDailyProfitSummaryReplacement(calculationSnapshot, {
-        storeId: params.storeId,
-        dates,
-        buildReplacement: params.buildReplacement,
-      });
       const client = await this.acquirePostgresClient();
       try {
-        await client.query("BEGIN");
+        await client.query(this.scopedPostgres ? "BEGIN ISOLATION LEVEL REPEATABLE READ" : "BEGIN");
+        const size = this.scopedPostgres && params.combineResults ? 7 : dates.length;
+        const parts: DailyProfitSummaryReplacementResult<T>[] = [];
+        for (let i = 0; i < dates.length; i += size) {
+          const days = dates.slice(i, i + size);
+          const inputs = this.scopedPostgres
+            ? this.normalizeSnapshot(await this.readScopedSnapshot({
+                tables: PROFIT_TABLES.filter(key => key !== "dailyStoreSummaries" && key !== "dailySalesUnitProfits"),
+                storeId: params.storeId, dates: days,
+              }, client), false)
+            : this.database;
+          parts.push(this.buildDailyProfitSummaryReplacement(inputs, {
+            storeId: params.storeId, dates: days, buildReplacement: db => params.buildReplacement(db, days),
+          }));
+        }
+        const replacement = {
+          dailySalesUnitProfits: parts.flatMap(part => part.dailySalesUnitProfits),
+          dailyStoreSummaries: parts.flatMap(part => part.dailyStoreSummaries),
+          result: params.combineResults ? params.combineResults(parts.map(part => part.result)) : parts[0].result,
+        };
         await this.deleteDailyProfitSummaryRowsFromPostgres(client, params.storeId, dates);
         await this.upsertTableRows(
           client,
@@ -3056,14 +3285,14 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
       : "ORDER_SYNC";
   }
 
-  private createPostgresPool(): Pool {
+  private createPostgresPool(prepare = false): Pool {
     return new Pool({
       connectionString: process.env.DATABASE_URL,
       max: 4,
       connectionTimeoutMillis: 10_000,
       statement_timeout: 30_000,
       // A server-side timeout cannot deliver its error over a stalled connection.
-      query_timeout: 45_000,
+      query_timeout: prepare ? 310_000 : 45_000,
       keepAlive: true,
       keepAliveInitialDelayMillis: 10_000,
       lock_timeout: 10_000,
@@ -3072,7 +3301,7 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
 
   private async initializePostgresStorage(prepare = false) {
     const startedAt = Date.now();
-    this.pool = this.createPostgresPool();
+    this.pool = this.createPostgresPool(prepare);
     this.pool.on("error", (error) => {
       console.error(`[DatabaseService] PostgreSQL idle client error: ${this.getErrorMessage(error)}`);
     });
@@ -3626,6 +3855,37 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
     return client;
   }
 
+  private async persistMappingGroups(client: PoolClient, table: StorageTable,
+    members: Map<string, string[]>, before: OrderItem[], after: OrderItem[]) {
+    const original = new Map(before.map(row => [row.id, row]));
+    if (before.length !== after.length) throw new Error("MAPPING_SCOPE_CANNOT_INSERT_OR_DELETE");
+    const changes = new Map<string, { prior: OrderItem; next: OrderItem }>();
+    for (const next of after) {
+      const prior = original.get(next.id);
+      const ids = members.get(next.id);
+      if (!prior || !ids) throw new Error("INVALID_MAPPING_GROUP");
+      if (prior.canonicalSalesUnitId === next.canonicalSalesUnitId) continue;
+      for (const id of ids) changes.set(id, { prior, next });
+    }
+    // Never persist a projected representative as a complete order. Lock only
+    // changed members and merge the mapping into their current full payload.
+    const ids = [...changes.keys()].sort();
+    for (let i = 0; i < ids.length; i += 500) {
+      const part = ids.slice(i, i + 500);
+      const locked = await client.query<{ id: string; payload: OrderItem }>(
+        "SELECT id, payload FROM order_items WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE", [part]);
+      if (locked.rows.length !== part.length) throw new ConflictException("주문 내역이 변경되었습니다.");
+      const updated = locked.rows.map(({ id, payload }) => {
+        const { prior, next } = changes.get(id)!;
+        if (mappingFields.some(key => (payload[key] ?? null) !== prior[key])) {
+          throw new ConflictException("주문 매핑이 변경되었습니다. 새로고침 후 다시 시도해 주세요.");
+        }
+        return { ...payload, canonicalSalesUnitId: next.canonicalSalesUnitId, updatedAt: next.updatedAt ?? payload.updatedAt };
+      });
+      await this.upsertTableRows(client, table, updated);
+    }
+  }
+
   private async persistSnapshotToPostgres(
     snapshot: DatabaseShape,
     options: {
@@ -3653,6 +3913,12 @@ export class DatabaseService implements OnModuleInit, OnApplicationShutdown {
         }
         const rows = snapshot[table.key] as Array<{ id: string }>;
         if (options.deltaBaseline) {
+          const raw = this.snapshotContext.getStore()?.raw;
+          const members = raw && table.key === "orderItems" && this.mappingMembers.get(raw);
+          if (members) {
+            await this.persistMappingGroups(client, table, members, options.deltaBaseline.orderItems, snapshot.orderItems);
+            continue;
+          }
           const previous = new Map((options.deltaBaseline[table.key] as Array<{ id: string }>).map((row) => [row.id, row]));
           const changed = rows.filter((row) => !isDeepStrictEqual(row, previous.get(row.id)));
           const ids = new Set(rows.map((row) => row.id));

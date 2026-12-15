@@ -1,3 +1,4 @@
+import { ParsedUploadScopeInterceptor } from "./database-scope.interceptor";
 import {
   Body,
   HttpCode,
@@ -501,7 +502,7 @@ export class AppController {
   }
 
   @Post("ad-uploads/batch")
-  @UseInterceptors(FilesInterceptor("files", 100, { limits: { fileSize: 10 * 1024 * 1024 } }))
+  @UseInterceptors(FilesInterceptor("files", 100, { limits: { fileSize: 10 * 1024 * 1024 } }), ParsedUploadScopeInterceptor)
   uploadAdBatch(
     @UploadedFiles() files: Express.Multer.File[],
     @Body("storeId") storeId?: string,
@@ -517,7 +518,7 @@ export class AppController {
   }
 
   @Post("ad-uploads/preview")
-  @UseInterceptors(FileInterceptor("file"))
+  @UseInterceptors(FileInterceptor("file"), ParsedUploadScopeInterceptor)
   previewAdUpload(
     @UploadedFile() file: Express.Multer.File,
     @Body("storeId") storeId: string,
@@ -771,7 +772,7 @@ export class AppController {
   }
 
   @Post("sales-unit-cost-snapshots/preview")
-  @UseInterceptors(FileInterceptor("file"))
+  @UseInterceptors(FileInterceptor("file"), ParsedUploadScopeInterceptor)
   previewCostSnapshot(
     @Body() body: { storeId: string; effectiveFrom: string },
     @UploadedFile() file: Express.Multer.File,
@@ -784,7 +785,7 @@ export class AppController {
   }
 
   @Post("sales-unit-cost-snapshots/import")
-  @UseInterceptors(FileInterceptor("file"))
+  @UseInterceptors(FileInterceptor("file"), ParsedUploadScopeInterceptor)
   async importCostSnapshot(
     @Body() body: { storeId: string; effectiveFrom: string; previewToken?: string },
     @UploadedFile() file: Express.Multer.File,

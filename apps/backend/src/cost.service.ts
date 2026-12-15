@@ -130,7 +130,7 @@ export class CostService {
         const to = item.effectiveTo
           ? countPaymentDatesBefore(dates, item.effectiveTo, true)
           : dates.length;
-        const appliedOrderItemCount = Math.max(0, to - from);
+        const appliedOrderItemCount = this.databaseService.costAppliedCount?.(item.id) ?? Math.max(0, to - from);
 
         return {
           ...item,
@@ -242,7 +242,7 @@ export class CostService {
     }
     this.storeService.ensureWritable(existing.storeId);
     ensureDateString(payload.effectiveFrom, "effectiveFrom");
-    const appliedCount = snapshot.orderItems.filter(
+    const appliedCount = this.databaseService.costAppliedCount?.(existing.id) ?? snapshot.orderItems.filter(
       (orderItem) =>
         orderItem.storeId === existing.storeId &&
         orderItem.canonicalSalesUnitId === existing.canonicalSalesUnitId &&
@@ -342,7 +342,7 @@ export class CostService {
       });
     }
     this.storeService.ensureWritable(existing.storeId);
-    const appliedCount = snapshot.orderItems.filter(
+    const appliedCount = this.databaseService.costAppliedCount?.(existing.id) ?? snapshot.orderItems.filter(
       (orderItem) =>
         orderItem.storeId === existing.storeId &&
         orderItem.canonicalSalesUnitId === existing.canonicalSalesUnitId &&

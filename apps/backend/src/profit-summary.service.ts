@@ -89,7 +89,9 @@ export class ProfitSummaryService {
   }) {
     ensureDateString(params.dateFrom, "dateFrom");
     const snapshot = this.databaseService.getSnapshot();
-    const dates = this.collectKnownProfitDatesFrom(snapshot, params.storeId, params.dateFrom);
+    const dates = this.databaseService.usesScopedPostgres?.()
+        ? await this.databaseService.knownProfitDates(params.storeId, params.dateFrom)
+        : this.collectKnownProfitDatesFrom(snapshot, params.storeId, params.dateFrom);
     return this.recalculateStoreDateList({
       storeId: params.storeId,
       dates,
@@ -142,7 +144,9 @@ export class ProfitSummaryService {
       const snapshot = this.databaseService.getSnapshot();
       return this.refreshStoreDateListBestEffort({
         storeId: params.storeId,
-        dates: this.collectKnownProfitDatesFrom(snapshot, params.storeId, params.dateFrom),
+        dates: this.databaseService.usesScopedPostgres?.()
+        ? await this.databaseService.knownProfitDates(params.storeId, params.dateFrom)
+        : this.collectKnownProfitDatesFrom(snapshot, params.storeId, params.dateFrom),
         reason: params.reason,
       });
     } catch {
@@ -174,8 +178,12 @@ export class ProfitSummaryService {
       const result = await this.databaseService.replaceDailyProfitSummariesCommitted({
         storeId: params.storeId,
         dates,
-        buildReplacement: (database) => {
-          const dailySalesUnitProfits = dates.flatMap((date) =>
+        combineResults: (parts: { salesUnitRowCount: number; storeSummaryRowCount: number }[]) => ({
+          salesUnitRowCount: parts.reduce((sum, part) => sum + part.salesUnitRowCount, 0),
+          storeSummaryRowCount: parts.reduce((sum, part) => sum + part.storeSummaryRowCount, 0),
+        }),
+        buildReplacement: (database, days = dates) => {
+          const dailySalesUnitProfits = days.flatMap((date) =>
             this.createStoredSalesUnitRows({
               database,
               storeId: params.storeId,
@@ -183,7 +191,7 @@ export class ProfitSummaryService {
               calculatedAt,
             }),
           );
-          const dailyStoreSummaries = dates.map((date) =>
+          const dailyStoreSummaries = days.map((date) =>
             this.createStoredStoreSummaryRow({
               database,
               storeId: params.storeId,

@@ -1,9 +1,44 @@
+import { RequestMethod } from "@nestjs/common";
+import { METHOD_METADATA, PATH_METADATA, MODULE_METADATA } from "@nestjs/common/constants";
+import { AppModule } from "./app.module";
+import { workerSnapshotScope } from "./snapshot-scope";
 import assert from "node:assert/strict";
 import { DatabaseService, POSTGRES_SCHEMA_VERSION } from "./database.service";
 import { requestSnapshotScope, PROFIT_TABLES } from "./snapshot-scope";
 import { createEmptyDatabase } from "./helpers";
 
 export async function runScopedStorageTests() {
+  let routes = 0;
+  for (const controller of Reflect.getMetadata(MODULE_METADATA.CONTROLLERS, AppModule)) {
+    const prefix = Reflect.getMetadata(PATH_METADATA, controller);
+    for (const name of Object.getOwnPropertyNames(controller.prototype)) {
+      const handler = controller.prototype[name];
+      const method = RequestMethod[Reflect.getMetadata(METHOD_METADATA, handler)];
+      if (!method) continue;
+      const params: Record<string, string> = {};
+      const suffix = String(Reflect.getMetadata(PATH_METADATA, handler)).replace(/:(\w+)/g, (_, key) => params[key] = "s");
+      const path = "/" + prefix + "/" + suffix.replace(/^\//, "");
+      const input = { storeId: "s", date: "2026-12-13" };
+      const plan = requestSnapshotScope({ path, method, params, query: input, body: input });
+      assert.ok(Array.isArray(plan.tables) && !plan.tables.includes("orders"), path);
+      if (plan.tables.includes("orderItems")) {
+        assert.ok(plan.storeId || plan.owner, path);
+        assert.ok(plan.dateFrom || plan.costUsageOnly || /mapping-seed|canonical-sales-units|product-registrations/.test(path), path);
+      }
+      if (plan.tables.includes("auditLogs")) assert.notEqual(plan.auditTarget, undefined, path);
+      if (plan.tables.includes("operations")) assert.ok(plan.activeOperationsOnly, path);
+      routes++;
+    }
+  }
+  assert.ok(routes >= 80);
+  console.log("PASS explicit database scopes for " + routes + " HTTP routes");
+  for (const method of ["GET", "POST"]) assert.throws(() => requestSnapshotScope({ method, path: "/api/v1/unknown" }), /UNDECLARED/);
+  for (const operationType of ["ORDER_SYNC", "AD_UPLOAD_CONFIRM", "RECALCULATE_ORDER_MAPPING", "RECALCULATE_AD_MAPPING"]) {
+    const plan = workerSnapshotScope({ operationType, id: "op", storeId: "s", requestJson: { batchId: "b", uploadId: "u" } } as any);
+    assert.equal(plan.storeId, "s");
+    assert.ok(!plan.tables.includes("orders") && !plan.tables.includes("auditLogs"));
+    if (operationType === "ORDER_SYNC") assert.ok(plan.syncRecovery && plan.batchId === "b");
+  }
   // Both empty and arbitrarily large histories must use the identical startup
   // query plan: connection probe + one indexed schema-version lookup.
   for (const historicalRows of [0, 1_000_000, 100_000_000]) {
@@ -31,6 +66,11 @@ export async function runScopedStorageTests() {
   const scope = requestSnapshotScope({ method: "GET", path: "/api/v1/dashboard/summary", query: { storeId: "s", date: "2026-12-13" } });
   assert.deepEqual(scope, { storeId: "s", dateFrom: "2026-12-13", dateTo: "2026-12-13", tables: PROFIT_TABLES });
   assert.ok(!scope.tables!.includes("orders") && !scope.tables!.includes("auditLogs"));
+  const purchaseScope = requestSnapshotScope({
+    method: "PUT", path: "/api/v1/daily-fake-purchases",
+    body: { storeId: "s", date: "2026-12-13", amount: 1000 },
+  });
+  assert.deepEqual(purchaseScope, { tables: ["stores", "operations"], activeOperationsOnly: true });
   for (const path of ["health", "operations", "profits/latest-date"]) {
     assert.deepEqual(requestSnapshotScope({ method: "GET", path: `/api/v1/${path}` }).tables, []);
   }
@@ -125,6 +165,8 @@ export async function runScopedStorageTests() {
   const paged = new DatabaseService() as any;
   paged.storageMode = "postgres";
   paged.scopedPostgres = true;
+  await assert.rejects(paged.withSnapshot({}, () => {}), /UNBOUNDED_SNAPSHOT/);
+  await assert.rejects(paged.withSnapshot({ storeId: "s", tables: ["orderItems"] }, () => {}), /UNBOUNDED_ORDER_ITEMS/);
   const cursors: Array<string | undefined> = [];
   paged.pool = { connect: async () => ({ release: () => {}, query: async (sql: string, values: unknown[] = []) => {
     if (!sql.startsWith("SELECT id, payload")) return { rows: [] };

@@ -317,7 +317,9 @@ export class OrderSyncService implements OnModuleInit {
         changedFrom,
         existingProductOrderIds:
           current && (!state || coverageGap)
-            ? snapshot.orderItems
+            ? this.databaseService.usesScopedPostgres?.()
+              ? await this.databaseService.syncProductOrderIds(storeId)
+              : snapshot.orderItems
                 .filter((item) => item.storeId === storeId)
                 .map((item) => item.externalProductOrderId)
             : undefined,
@@ -362,7 +364,7 @@ export class OrderSyncService implements OnModuleInit {
         validatedCount: chunk.validatedCount,
       });
       await this.databaseService.commitOrderSync(
-        (draft) => {
+        (draft, loadEvidence) => {
           const ordersById = new Map(
             draft.orders
               .filter((item) => item.storeId === storeId)
@@ -620,12 +622,6 @@ export class OrderSyncService implements OnModuleInit {
             pending?.delete(sourceEntry.externalProductOrderId);
           }
 
-          recalculateOrderMappingsForTouchedItems(draft, {
-            storeId,
-            signatureIds: touchedSignatureIds,
-            orderItemIds: touchedOrderItemIds,
-          });
-
           if (context) {
             const operation = draft.operations.find(
               (item) => item.id === context.fence.id,
@@ -639,6 +635,12 @@ export class OrderSyncService implements OnModuleInit {
               lastProgressAt: nowIso(),
             };
           }
+          const mapItems = (evidence?: import("./database.service").MappingEvidence[]) =>
+            recalculateOrderMappingsForTouchedItems(draft, {
+              storeId, signatureIds: touchedSignatureIds, orderItemIds: touchedOrderItemIds, evidence,
+            });
+          if (loadEvidence) return loadEvidence(touchedSignatureIds).then(mapItems);
+          mapItems();
         },
         context?.fence,
         storeId,
@@ -660,14 +662,13 @@ export class OrderSyncService implements OnModuleInit {
     }
     // Retention applies to historical rows too, once per run rather than once per fetched chunk.
     const retainedSnapshot = this.databaseService.getSnapshot();
-    if (
-      retainedSnapshot.orders.some(
-        (item) => item.storeId === storeId && item.rawPayload,
-      ) ||
-      retainedSnapshot.orderItems.some(
-        (item) => item.storeId === storeId && item.rawPayload,
-      )
-    ) {
+    const retention = this.databaseService.usesScopedPostgres?.()
+      ? await this.databaseService.retentionIds(storeId)
+      : {
+          orderIds: new Set(retainedSnapshot.orders.filter(row => row.storeId === storeId && row.rawPayload).map(row => row.externalOrderId)),
+          itemIds: new Set(retainedSnapshot.orderItems.filter(row => row.storeId === storeId && row.rawPayload).map(row => row.externalProductOrderId)),
+        };
+    if (retention.orderIds.size || retention.itemIds.size) {
       await this.databaseService.commitOrderSync(
         (draft) => {
           const pruned = pruneExpiredOrderRawPayloads(
@@ -681,18 +682,7 @@ export class OrderSyncService implements OnModuleInit {
         },
         context?.fence,
         storeId,
-        {
-          orderIds: new Set(
-            retainedSnapshot.orders
-              .filter((item) => item.storeId === storeId && item.rawPayload)
-              .map((item) => item.externalOrderId),
-          ),
-          itemIds: new Set(
-            retainedSnapshot.orderItems
-              .filter((item) => item.storeId === storeId && item.rawPayload)
-              .map((item) => item.externalProductOrderId),
-          ),
-        },
+        retention,
       );
     }
     await context?.progress({ stage: "RECALCULATING" });

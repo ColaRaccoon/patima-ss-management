@@ -217,7 +217,7 @@ export class OrderMappingService implements OnModuleInit, OnApplicationBootstrap
     await this.recalculateProfitSummariesForOrderDates(storeId);
 
     return {
-      recalculatedOrderItems: this.databaseService
+      recalculatedOrderItems: this.databaseService.mappedOrderCount?.(storeId) ?? this.databaseService
         .getSnapshot()
         .orderItems.filter((item) => item.storeId === storeId).length,
     };
